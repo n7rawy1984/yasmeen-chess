@@ -76,6 +76,7 @@ let selected:string|null=null, lastMove:{from:string,to:string}|null=null, think
 let clocks={w:600,b:600}, clockTimer:any=null;
 let resultInfo:{title:string;sub:string}|null=null;
 let coachLines:Line[]=[];
+let losingStreak=0; // consecutive Yasmin turns evaluated as hopelessly lost
 type Reviewed={san:string;uci:string;color:string;cls:Cls;bestSan:string;bestUci:string;fenAfter:string;fenBefore:string;evalWhite:number;mateWhite:number|null;winLoss:number;comment:string};
 let reviewed:Reviewed[]=[], reviewing=false, filterCls:Cls|null=null;
 let reviewMode=false, reviewIdx=-1; // -1 = start position / summary
@@ -174,7 +175,7 @@ function makePiece(sq:string,type:string,color:string):PieceEl{
 function pieceAt(sq:string){for(const p of pieces.values())if(p.sq===sq)return p;return null}
 function removePiece(p:PieceEl,fade:boolean){
   for(const [id,v] of pieces)if(v===p)pieces.delete(id);
-  if(fade){p.el.classList.add('captured');setTimeout(()=>p.el.remove(),180)}else p.el.remove();
+  if(fade){p.el.classList.add('captured');setTimeout(()=>p.el.remove(),140)}else p.el.remove();
 }
 /** Reconcile DOM pieces with a FEN. If animUci given, that piece slides. */
 function syncBoard(fen:string,animUci?:string){
@@ -193,7 +194,7 @@ function syncBoard(fen:string,animUci?:string){
       const t=target.get(to);
       if(t&&(t.type!==mover.type||t.color!==mover.color)){mover.type=t.type;mover.color=t.color;mover.el.innerHTML=`<img alt="" draggable="false" src="/pieces/${t.color}${t.type.toUpperCase()}.svg">`}
       mover.el.style.zIndex='8'; placeEl(mover,true);
-      setTimeout(()=>{mover.el.style.zIndex='3'},230);
+      setTimeout(()=>{mover.el.style.zIndex='3'},170);
       // castling rook
       if(mover.type==='k'&&Math.abs(FILES.indexOf(to[0])-FILES.indexOf(from[0]))===2){
         const rank=from[1], rookFrom=(to[0]==='g'?'h':'a')+rank, rookTo=(to[0]==='g'?'f':'d')+rank;
@@ -301,7 +302,7 @@ function render(){
 
 // ---------- Save / restore (simplest: one key, one JSON) ----------
 function saveGame(){try{localStorage.setItem('yc-game',JSON.stringify({
-  pgn:game.pgn(),playerColor,level,clocks,coach,over,resultText,resultInfo,lastMove}))}catch{}}
+  pgn:game.pgn(),playerColor,level,clocks,coach,over,resultText,resultInfo,lastMove,losingStreak}))}catch{}}
 function loadGame():boolean{
   try{
     const s=JSON.parse(localStorage.getItem('yc-game')||'null');
@@ -310,7 +311,7 @@ function loadGame():boolean{
     game=g; playerColor=s.playerColor==='b'?'b':'w';
     level=[400,600,800,1000,1200,1400].includes(s.level)?s.level:800;
     clocks={w:+s.clocks?.w||600,b:+s.clocks?.b||600};
-    coach=!!s.coach; over=!!s.over; resultText=s.resultText||''; resultInfo=s.resultInfo||null;
+    coach=!!s.coach; losingStreak=+s.losingStreak||0; over=!!s.over; resultText=s.resultText||''; resultInfo=s.resultInfo||null;
     const h=game.history({verbose:true});
     lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
     selected=null;reviewed=[];reviewMode=false;reviewIdx=-1;coachLines=[];
@@ -332,7 +333,7 @@ function startClock(){clearInterval(clockTimer);clockTimer=setInterval(()=>{
   renderClocks();
 },250)}
 function newGame(){
-  game=new Chess();over=false;resultText='';resultInfo=null;$('#resultBanner').style.display='none';selected=null;lastMove=null;reviewed=[];reviewMode=false;reviewIdx=-1;filterCls=null;clocks={w:600,b:600};coachLines=[];coachSeq++;
+  game=new Chess();losingStreak=0;over=false;resultText='';resultInfo=null;$('#resultBanner').style.display='none';selected=null;lastMove=null;reviewed=[];reviewMode=false;reviewIdx=-1;filterCls=null;clocks={w:600,b:600};coachLines=[];coachSeq++;
   $('#endCard').style.display='none';$('#reviewBox').innerHTML='';exitReviewUI();
   buildSquares(); syncBoard(game.fen()); startClock(); render(); saveGame(); maybeYasmin(); updateCoach();
 }
@@ -373,20 +374,77 @@ function tryMove(from:string,to:string,promo='q'):boolean{
 function showPromo(from:string,to:string){const d=document.createElement('div');d.className='promo';
   d.innerHTML=`<div>${['q','r','b','n'].map(p=>`<button data-p="${p}"><img alt="" src="/pieces/${playerColor}${p.toUpperCase()}.svg"></button>`).join('')}</div>`;wrap.appendChild(d);
   d.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{d.remove();tryMove(from,to,(b as HTMLElement).dataset.p)}));}
+// ---------- Endgame conversion helpers ----------
+const PIECE_CP:Record<string,number>={p:100,n:320,b:330,r:500,q:900,k:0};
+function materialDiffCp(forColor:string){ // + = forColor is up material
+  let d=0; for(const row of game.board())for(const pc of row)if(pc)
+    d+=(pc.color===forColor?1:-1)*PIECE_CP[pc.type];
+  return d;
+}
+function isEndgame(){
+  let pieces=0,queens=0,nonPawn=0;
+  for(const row of game.board())for(const pc of row)if(pc){pieces++;
+    if(pc.type==='q')queens++;
+    if(pc.type!=='p'&&pc.type!=='k')nonPawn+=PIECE_CP[pc.type];}
+  return queens===0||pieces<=12||nonPawn<=2600;
+}
+function positionKey(fen:string){return fen.split(' ').slice(0,4).join(' ')}
+function seenCount(fen:string){ // how often this position already occurred in the game
+  const key=positionKey(fen); let n=0;
+  const hist=game.history({verbose:true}) as any[];
+  if(hist.length&&positionKey(hist[0].before)===key)n++;
+  for(const m of hist)if(positionKey(m.after)===key)n++;
+  return n;
+}
+function repeatsAfter(uci:string){ // would this move create a 3rd occurrence?
+  const g=new Chess(game.fen());
+  try{const m=g.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]||'q'});if(!m)return false}catch{return false}
+  return seenCount(g.fen())>=2;
+}
 async function maybeYasmin(){
   if(over||game.turn()===playerColor)return; thinking=true;render();
   const t0=Date.now();
-  const lines=await engine.analyze(game.fen(),6,level>=1200?900:650);
+  const yasminColor=playerColor==='w'?'b':'w';
+  const endgame=isEndgame();
+  // Deeper search in the endgame so conversion is precise, still snappy.
+  let lines=await engine.analyze(game.fen(),6,endgame?1200:(level>=1200?900:650));
+  // Clearly winning but not yet endgame: one deeper look to convert cleanly.
+  if(lines.length&&!endgame&&(lines[0].cp>=300||(lines[0].mate!==null&&lines[0].mate>0)))
+    lines=await engine.analyze(game.fen(),6,1100);
   let uci=lines[0]?.move;
   if(lines.length){
     const best=lines[0].cp;
+    // Hopelessly lost for several of her turns in a row: resign politely
+    // instead of dragging the game out.
+    if((lines[0].mate===null&&best<=-800)||(lines[0].mate!==null&&lines[0].mate>=-5))losingStreak++;
+    else losingStreak=0;
+    if(losingStreak>=3){
+      thinking=false;render();
+      endGame('استسلمت ياسمين بأدب — فزت يا محمد 🎉','resign');
+      return;
+    }
     const legal=new Map(game.moves({verbose:true}).map((m:any)=>[m.from+m.to+(m.promotion||''),m]));
     const capVal=(u:string)=>{const m=legal.get(u)||legal.get(u.slice(0,4));return m?.captured?({p:1,n:3,b:3,r:5,q:9} as any)[m.captured]:0};
     const second=lines[1];
     // Strict guard: never pass up a clearly winning capture / free piece,
     // and never walk into mate when an alternative exists.
     const bestIsWinningCapture=capVal(lines[0].move)>=1&&(!second||best-second.cp>=70);
-    if((lines[0].mate!==null&&lines[0].mate>0)||bestIsWinningCapture){
+    // Conversion mode: clearly winning (eval or a whole piece up) or any
+    // endgame — no random window, always the engine's best move, so a won
+    // game actually finishes instead of wandering.
+    const converting=endgame||best>=300||materialDiffCp(yasminColor)>=300
+      ||(lines[0].mate!==null&&lines[0].mate>0);
+    if(converting){
+      uci=lines[0].move;
+      // Winning: never repeat the position a 3rd time if a still-winning
+      // alternative exists (engine best already prefers mate/promotion/
+      // simplification; this only breaks repetition loops).
+      if(best>150&&repeatsAfter(uci)){
+        const alt=lines.find(l=>l.move!==uci&&l.cp>=150&&!repeatsAfter(l.move)
+          &&!(l.mate!==null&&l.mate<0));
+        if(alt)uci=alt.move;
+      }
+    }else if((lines[0].mate!==null&&lines[0].mate>0)||bestIsWinningCapture){
       uci=lines[0].move;
     }else{
       // Small human variety, but a tight window: no illogical carelessness.
@@ -467,7 +525,7 @@ function moveDrag(e:PointerEvent){
   const {x,y}=sqXY(dragSq);
   const dx=e.clientX-r.left-(x*size+size/2), dy=e.clientY-r.top-(y*size+size/2);
   if(Math.abs(dx)+Math.abs(dy)>6)dragMoved=true;
-  dragEl.style.transform=`translate(${dx}px,${dy}px) scale(1.12)`;
+  dragEl.style.transform=`translate(${dx}px,${dy}px) scale(1.05)`;
 }
 wrap.addEventListener('pointermove',e=>{if(dragEl)moveDrag(e)});
 function endDrag(e:PointerEvent){

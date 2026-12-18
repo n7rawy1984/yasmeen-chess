@@ -13,14 +13,14 @@ h1{font-size:22px;margin:0}.engine{font-size:11px;color:#bdb8b2;direction:ltr;te
 /* Board row: eval bar (review only) + board. Board is full width in play. */
 #boardRow{display:flex;align-items:stretch;direction:ltr}
 #evalBar{position:relative;width:22px;flex:none;background:#403d39;overflow:hidden}
-#evalWhite{position:absolute;bottom:0;left:0;right:0;background:#f4f4f4;height:50%;transition:height .45s cubic-bezier(.25,.8,.3,1)}
+#evalWhite{position:absolute;bottom:0;left:0;right:0;background:#f4f4f4;height:50%;transition:height .3s ease-out}
 #evalLbl{position:absolute;left:0;right:0;text-align:center;font-size:9px;font-weight:800;direction:ltr;z-index:2}
 #boardWrap{position:relative;flex:1;aspect-ratio:1;direction:ltr;touch-action:none;user-select:none;-webkit-user-select:none;background:#739552;overflow:hidden}
 #board{position:absolute;inset:0}
 .sq{position:absolute;width:12.5%;height:12.5%}
 .sq.l{background:#eaeed2}.sq.d{background:#739552}
 .sq.last::before,.sq.sel::before{content:'';position:absolute;inset:0;background:rgba(247,236,89,.55)}
-.sq.chk::before{content:'';position:absolute;inset:0;background:radial-gradient(circle,rgba(255,0,0,.85) 18%,rgba(231,0,0,.55) 45%,rgba(169,0,0,0) 72%)}
+.sq.chk::before{content:'';position:absolute;inset:0;background:radial-gradient(circle,rgba(255,0,0,.65) 18%,rgba(231,0,0,.4) 45%,rgba(169,0,0,0) 72%)}
 .sq.dot::after{content:'';position:absolute;left:50%;top:50%;width:27%;height:27%;transform:translate(-50%,-50%);border-radius:50%;background:rgba(20,85,30,.28);z-index:2}
 .sq.ring::after{content:'';position:absolute;inset:1.5%;border-radius:50%;border:calc(min(100vw,560px)/110) solid rgba(20,85,30,.32);z-index:2}
 .coord{position:absolute;font-size:11px;font-weight:700;pointer-events:none;z-index:1}
@@ -28,10 +28,10 @@ h1{font-size:22px;margin:0}.engine{font-size:11px;color:#bdb8b2;direction:ltr;te
 
 /* Pieces: persistent elements, slide with transform-free left/top transition */
 .piece{position:absolute;width:12.5%;height:12.5%;display:grid;place-items:center;z-index:3;pointer-events:none;
-  transition:left .2s cubic-bezier(.25,.8,.3,1),top .2s cubic-bezier(.25,.8,.3,1),opacity .18s ease;will-change:left,top}
+  transition:left .14s ease-out,top .14s ease-out,opacity .12s ease;will-change:left,top}
 .piece.noanim{transition:none}
-.piece img{width:94%;height:94%;pointer-events:none;filter:drop-shadow(0 1px 1px rgba(0,0,0,.35))}
-.piece.drag{transition:none;z-index:10;filter:drop-shadow(0 8px 8px rgba(0,0,0,.45))}
+.piece img{width:94%;height:94%;pointer-events:none;filter:drop-shadow(0 1px 1px rgba(0,0,0,.25))}
+.piece.drag{transition:none;z-index:10;filter:drop-shadow(0 4px 4px rgba(0,0,0,.35))}
 .piece.captured{opacity:0;z-index:2}
 .badge{position:absolute;z-index:6;width:6.5%;height:6.5%;display:grid;place-items:center;font-size:20px;pointer-events:none}
 #arrows{position:absolute;inset:0;width:100%;height:100%;z-index:5;pointer-events:none}
@@ -46,7 +46,7 @@ h1{font-size:22px;margin:0}.engine{font-size:11px;color:#bdb8b2;direction:ltr;te
 
 .panel{padding:10px 14px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 button,select{background:#45413c;color:#fff;border:0;border-radius:8px;padding:10px 13px;font-size:15px;font-family:inherit;cursor:pointer}
-button:active{transform:scale(.97)}button.primary{background:#81b64c;font-weight:800}button.on{background:#81b64c;color:#fff}
+button:active{transform:scale(.99)}button.primary{background:#81b64c;font-weight:800}button.on{background:#81b64c;color:#fff}
 .card{background:#262421;border-radius:12px;padding:12px;margin:10px 14px}.card h3{margin:0 0 8px}
 .coachMove{display:flex;gap:8px;align-items:center;width:100%;text-align:right;margin:5px 0;background:#312e2b;min-height:44px}
 .rank{font-weight:900;width:22px}.ev{direction:ltr;color:#b6e388;font-weight:800}
@@ -67,7 +67,7 @@ tr.click{cursor:pointer}tr.click:hover{background:#312e2b}tr.click.on{background
 .rvTable td.rvCls{text-align:left;font-weight:700}
 .rvTable .clsIcon{margin-inline-end:7px;vertical-align:-6px}
 .rvProg{height:8px;background:#3a3733;border-radius:99px;overflow:hidden}
-.rvProg>div{height:100%;background:#81b64c;transition:width .25s ease}
+.rvProg>div{height:100%;background:#81b64c;transition:width .18s ease}
 
 .tabs{position:fixed;bottom:0;left:0;right:0;background:#262421;display:flex;justify-content:space-around;padding:8px calc(8px + env(safe-area-inset-bottom));z-index:20}
 .tabs button{background:none;font-size:14px}.tabs button.on{color:#b6e388;background:none;font-weight:800}
