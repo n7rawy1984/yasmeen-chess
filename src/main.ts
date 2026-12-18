@@ -1,4 +1,6 @@
 import { Chess } from 'chess.js';
+// @ts-ignore - gifenc ships no types
+import { GIFEncoder, quantize, applyPalette } from 'gifenc';
 import './style.css';
 
 const GLYPH: Record<string,string> = {k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
@@ -72,6 +74,7 @@ let game=new Chess();
 let playerColor:'w'|'b'='w', level=800, coach=false;
 let selected:string|null=null, lastMove:{from:string,to:string}|null=null, thinking=false, over=false, resultText='';
 let clocks={w:600,b:600}, clockTimer:any=null;
+let resultInfo:{title:string;sub:string}|null=null;
 let coachLines:Line[]=[];
 type Reviewed={san:string;uci:string;color:string;cls:Cls;bestSan:string;bestUci:string;fenAfter:string;fenBefore:string;evalWhite:number;mateWhite:number|null;winLoss:number;comment:string};
 let reviewed:Reviewed[]=[], reviewing=false, filterCls:Cls|null=null;
@@ -82,7 +85,7 @@ const store={get(k:string,d:any){try{return JSON.parse(localStorage.getItem(k)||
 document.querySelector('#app')!.innerHTML=`
 <header><h1>♟️ شطرنج ياسمين</h1><div class="engine" id="engineName">Stockfish…</div></header>
 <main id="gameTab">
- <div class="bar"><div class="avatar">🌸</div><div class="who"><div class="nm">ياسمين <span class="sub" id="lvlLbl"></span></div><div class="sub" id="status">دورك يا محمد</div></div><div class="clock" id="clockTop">10:00</div></div>
+ <div class="bar"><div class="avatar"><img alt="ياسمين" src="/yasmin.svg"></div><div class="who"><div class="nm">ياسمين <span class="sub" id="lvlLbl"></span></div><div class="sub" id="status">دورك يا محمد</div></div><div class="clock" id="clockTop">10:00</div></div>
  <div id="boardRow">
   <div id="evalBar" style="display:none"><div id="evalWhite"></div><div id="evalLbl">0.0</div></div>
   <div id="boardWrap"><div id="board"></div><svg id="arrows" viewBox="0 0 800 800"></svg><div id="clsBadge" style="display:none"></div></div>
@@ -94,13 +97,23 @@ document.querySelector('#app')!.innerHTML=`
    <button id="rvExit">خروج من التحليل</button>
  </div>
  <div id="coachComment" style="display:none"></div>
- <div class="bar"><div class="avatar me">م</div><div class="who"><div class="nm">محمد</div><div class="sub" id="captured"></div></div><div class="clock on" id="clockBot">10:00</div></div>
+ <div class="bar"><div class="avatar me"><img alt="محمد" src="/mohamed.svg"></div><div class="who"><div class="nm">محمد</div><div class="sub" id="captured"></div></div><div class="clock on" id="clockBot">10:00</div></div>
+ <div id="resultBanner" style="display:none"><div id="resultTitle" dir="ltr"></div><div id="resultSub" dir="ltr"></div></div>
  <div class="panel"><div class="row">
   <button class="primary" id="newBtn">مباراة جديدة</button>
   <select id="levelSel">${[400,600,800,1000,1200,1400].map(l=>`<option ${l===800?'selected':''} value="${l}">مستوى ${l}</option>`).join('')}</select>
   <select id="colorSel"><option value="w">ألعب بالأبيض</option><option value="b">ألعب بالأسود</option></select>
   <button id="coachBtn">وضع التعلم</button><button id="undoBtn">تراجع</button><button id="resignBtn">استسلام</button><button id="fsBtn">⛶ ملء الشاشة</button>
+ </div><div class="row" style="margin-top:8px">
+  <button id="shareBtn">📤 شارك المباراة مع ياسمين</button>
+  <button id="gifBtn">🎞️ تحميل GIF للمباراة</button>
  </div></div>
+ <div class="card" id="gifCard" style="display:none"><h3>🎞️ خيارات الـGIF</h3>
+  <div class="row">
+   <select id="gifContent"><option value="board">اللوحة والنقلات بس</option><option value="names">مع الأسماء والنتيجة</option></select>
+   <select id="gifSpeed"><option value="900">بطيء</option><option value="500" selected>متوسط</option><option value="250">سريع</option></select>
+   <button class="primary" id="gifGo">تحميل GIF</button>
+  </div><div class="muted" id="gifProg" style="margin-top:8px"></div></div>
  <div class="card" id="coachCard" style="display:none"><h3>🎓 أفضل 3 نقلات — بكامل قوة المحرك</h3><div id="coachList" class="muted">يحسب…</div></div>
  <div class="card" id="endCard" style="display:none"><h3 id="endTitle"></h3><div class="row"><button class="primary" id="reviewBtn">Game Review · تحليل المباراة</button><button id="againBtn">مباراة جديدة</button></div><div id="reviewBox"></div></div>
  <div class="card"><h3>النقلات</h3><div class="moves" id="moveList"></div></div>
@@ -288,7 +301,7 @@ function render(){
 
 // ---------- Save / restore (simplest: one key, one JSON) ----------
 function saveGame(){try{localStorage.setItem('yc-game',JSON.stringify({
-  pgn:game.pgn(),playerColor,level,clocks,coach,over,resultText,lastMove}))}catch{}}
+  pgn:game.pgn(),playerColor,level,clocks,coach,over,resultText,resultInfo,lastMove}))}catch{}}
 function loadGame():boolean{
   try{
     const s=JSON.parse(localStorage.getItem('yc-game')||'null');
@@ -297,7 +310,7 @@ function loadGame():boolean{
     game=g; playerColor=s.playerColor==='b'?'b':'w';
     level=[400,600,800,1000,1200,1400].includes(s.level)?s.level:800;
     clocks={w:+s.clocks?.w||600,b:+s.clocks?.b||600};
-    coach=!!s.coach; over=!!s.over; resultText=s.resultText||'';
+    coach=!!s.coach; over=!!s.over; resultText=s.resultText||''; resultInfo=s.resultInfo||null;
     const h=game.history({verbose:true});
     lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
     selected=null;reviewed=[];reviewMode=false;reviewIdx=-1;coachLines=[];
@@ -305,7 +318,7 @@ function loadGame():boolean{
     ($('#colorSel') as HTMLSelectElement).value=playerColor;
     $('#coachBtn').classList.toggle('on',coach);
     $('#endCard').style.display=over?'block':'none';
-    if(over)$('#endTitle').textContent=resultText;
+    if(over){$('#endTitle').textContent=resultText;showResultBanner()}
     buildSquares();syncBoard(game.fen());startClock();render();
     return true;
   }catch{return false}
@@ -319,11 +332,27 @@ function startClock(){clearInterval(clockTimer);clockTimer=setInterval(()=>{
   renderClocks();
 },250)}
 function newGame(){
-  game=new Chess();over=false;resultText='';selected=null;lastMove=null;reviewed=[];reviewMode=false;reviewIdx=-1;filterCls=null;clocks={w:600,b:600};coachLines=[];coachSeq++;
+  game=new Chess();over=false;resultText='';resultInfo=null;$('#resultBanner').style.display='none';selected=null;lastMove=null;reviewed=[];reviewMode=false;reviewIdx=-1;filterCls=null;clocks={w:600,b:600};coachLines=[];coachSeq++;
   $('#endCard').style.display='none';$('#reviewBox').innerHTML='';exitReviewUI();
   buildSquares(); syncBoard(game.fen()); startClock(); render(); saveGame(); maybeYasmin(); updateCoach();
 }
-function endGame(text:string){if(over)return;over=true;resultText=text;$('#endTitle').textContent=text;$('#endCard').style.display='block';
+function showResultBanner(){
+  if(!resultInfo)return;
+  $('#resultTitle').textContent=resultInfo.title;
+  $('#resultSub').textContent=resultInfo.sub;
+  $('#resultBanner').style.display='block';
+  $('#resultBanner').className=resultInfo.title==='You Won!'?'win':resultInfo.title==='Draw'?'draw':'lose';
+}
+function endGame(text:string,reason?:string){if(over)return;over=true;resultText=text;$('#endTitle').textContent=text;$('#endCard').style.display='block';
+  const mate=game.isCheckmate();
+  const winnerColor:string|null=mate?(game.turn()==='w'?'b':'w')
+    :text.includes('فزت')?playerColor:text.includes('فازت ياسمين')?(playerColor==='w'?'b':'w'):null;
+  const why=reason||(mate?'checkmate':game.isStalemate()?'stalemate':text.includes('وقت')?'time':text.includes('استسلمت')?'resign':'draw');
+  resultInfo=winnerColor===null
+    ?{title:'Draw',sub:`Draw · ${why}`}
+    :{title:winnerColor===playerColor?'You Won!':'Yasmin Won',
+      sub:`${winnerColor==='w'?'White':'Black'} Won · ${why}`};
+  showResultBanner();
   const hist=store.get('yc-history',[]);hist.unshift({date:new Date().toISOString(),result:text,moves:game.history().join(' '),level});store.set('yc-history',hist.slice(0,50));renderHistory();render();saveGame();}
 function checkEnd(){if(game.isCheckmate()){endGame(game.turn()===playerColor?'كش مات — فازت ياسمين':'كش مات — فزت يا محمد 🎉');return true}
   if(game.isDraw()||game.isStalemate()){endGame('تعادل 🤝');return true}return false}
@@ -351,12 +380,24 @@ async function maybeYasmin(){
   let uci=lines[0]?.move;
   if(lines.length){
     const best=lines[0].cp;
-    const windowCp:Record<number,number>={400:220,600:140,800:60,1000:40,1200:25,1400:12};
-    const cap:Record<number,number>={400:350,600:220,800:120,1000:90,1200:60,1400:35};
-    const cands=lines.filter(l=>(best-l.cp<=Math.min(windowCp[level]??60,cap[level]??120)&&l.mate===null)||l===lines[0]);
-    const pool=cands.length?cands:[lines[0]];
-    const pick=pool[Math.min(pool.length-1,Math.floor(Math.pow(Math.random(),1.6)*pool.length))];
-    uci=pick.move;
+    const legal=new Map(game.moves({verbose:true}).map((m:any)=>[m.from+m.to+(m.promotion||''),m]));
+    const capVal=(u:string)=>{const m=legal.get(u)||legal.get(u.slice(0,4));return m?.captured?({p:1,n:3,b:3,r:5,q:9} as any)[m.captured]:0};
+    const second=lines[1];
+    // Strict guard: never pass up a clearly winning capture / free piece,
+    // and never walk into mate when an alternative exists.
+    const bestIsWinningCapture=capVal(lines[0].move)>=1&&(!second||best-second.cp>=70);
+    if((lines[0].mate!==null&&lines[0].mate>0)||bestIsWinningCapture){
+      uci=lines[0].move;
+    }else{
+      // Small human variety, but a tight window: no illogical carelessness.
+      const windowCp:Record<number,number>={400:150,600:90,800:35,1000:25,1200:15,1400:8};
+      const cap:Record<number,number>={400:250,600:150,800:70,1000:55,1200:40,1400:25};
+      const lim=Math.min(windowCp[level]??35,cap[level]??70);
+      const cands=lines.filter(l=>l===lines[0]||(best-l.cp<=lim&&!(l.mate!==null&&l.mate<0)));
+      const pool=cands.length?cands:[lines[0]];
+      const pick=pool[Math.min(pool.length-1,Math.floor(Math.pow(Math.random(),1.6)*pool.length))];
+      uci=pick.move;
+    }
   }
   const wait=Math.max(0,650+Math.random()*700-(Date.now()-t0));
   await new Promise(r=>setTimeout(r,wait));
@@ -618,16 +659,113 @@ function renderPlan(){
 }
 function renderHistory(){const h=store.get('yc-history',[]);$('#history').innerHTML=h.length?h.slice(0,10).map((x:any)=>`<div class="stage"><span>${x.result}</span><span class="muted">${new Date(x.date).toLocaleDateString('ar-EG')}</span></div>`).join(''):'لا مباريات بعد — العب أول مباراة يا بطل'}
 
+
+// ---------- Share game with Yasmin (chat) ----------
+async function shareGame(btn:HTMLElement){
+  const hist=game.history();
+  const moves=hist.map((m,i)=>i%2===0?`${i/2+1}. ${m}`:m).join(' ');
+  const text=`يا ياسمين، دي مباراتنا (مستوى ${level}، أنا لعبت ${playerColor==='w'?'بالأبيض':'بالأسود'})${over?` — النتيجة: ${resultText}`:''}\n${moves||'(لسه مفيش نقلات)'}\nPGN: ${game.pgn()||'-'}`;
+  const done=(msg:string)=>{const old=btn.textContent;btn.textContent=msg;setTimeout(()=>btn.textContent=old,2200)};
+  try{
+    if((navigator as any).share){await (navigator as any).share({title:'مباراة شطرنج ياسمين',text});done('✓ اتبعتت');return}
+    throw new Error('no share');
+  }catch(e:any){
+    if(e&&e.name==='AbortError')return;
+    try{await navigator.clipboard.writeText(text);done('✓ اتنسخت — الصقها في الشات')}
+    catch{done('النسخ فشل — جرّب تاني')}
+  }
+}
+
+// ---------- GIF export (in-browser, Chess.com style) ----------
+const pieceImgCache=new Map<string,Promise<HTMLImageElement>>();
+function pieceImg(color:string,type:string){
+  const k=color+type;
+  if(!pieceImgCache.has(k))pieceImgCache.set(k,new Promise((res,rej)=>{
+    const img=new Image();img.onload=()=>res(img);img.onerror=rej;
+    img.src=`/pieces/${color}${type.toUpperCase()}.svg`;
+  }));
+  return pieceImgCache.get(k)!;
+}
+async function makeGif(){
+  const prog=$('#gifProg'), go=$('#gifGo') as HTMLButtonElement;
+  const withNames=($('#gifContent') as HTMLSelectElement).value==='names';
+  const delay=+($('#gifSpeed') as HTMLSelectElement).value;
+  const hist=game.history({verbose:true});
+  if(!hist.length){prog.textContent='العب نقلة واحدة على الأقل الأول';return}
+  go.disabled=true;
+  try{
+    const S=480, sq=S/8, head=withNames?44:0, foot=withNames?44:0;
+    const canvas=document.createElement('canvas');canvas.width=S;canvas.height=S+head+foot;
+    const ctx=canvas.getContext('2d')!;
+    const imgs=new Map<string,HTMLImageElement>();
+    for(const c of ['w','b'])for(const t of ['k','q','r','b','n','p'])imgs.set(c+t,await pieceImg(c,t));
+    const gif=GIFEncoder();
+    const g=new Chess();
+    const total=hist.length+1;
+    for(let i=0;i<total;i++){
+      const last=i>0?hist[i-1]:null;
+      // header / footer
+      ctx.fillStyle='#312e2b';ctx.fillRect(0,0,S,S+head+foot);
+      if(withNames){
+        ctx.fillStyle='#fff';ctx.font='bold 20px system-ui,sans-serif';ctx.textBaseline='middle';
+        const top=playerColor==='w'?'ياسمين ('+level+')':'محمد', bot=playerColor==='w'?'محمد':'ياسمين ('+level+')';
+        ctx.textAlign='left';ctx.fillText(top,12,head/2);
+        ctx.textAlign='right';ctx.fillText(i===0?'':`${Math.ceil(i/2)}${i%2?'…':'.'} ${hist[i-1].san}`,S-12,head/2);
+        ctx.textAlign='left';ctx.fillText(bot,12,head+S+foot/2);
+        if(i===total-1&&over){ctx.textAlign='right';ctx.fillStyle='#b6e388';
+          ctx.fillText(resultInfo?`${resultInfo.title} · ${resultInfo.sub}`:resultText,S-12,head+S+foot/2)}
+      }
+      // board squares + last-move highlight + coords
+      for(let y=0;y<8;y++)for(let x=0;x<8;x++){
+        const f=playerColor==='w'?x:7-x, r=playerColor==='w'?7-y:y;
+        const name=FILES[f]+(r+1);
+        ctx.fillStyle=(f+r)%2?'#eaeed2':'#739552';
+        ctx.fillRect(x*sq,head+y*sq,sq,sq);
+        if(last&&(last.from===name||last.to===name)){ctx.fillStyle='rgba(247,236,89,.55)';ctx.fillRect(x*sq,head+y*sq,sq,sq)}
+        ctx.fillStyle=(f+r)%2?'#739552':'#eaeed2';ctx.font='bold 13px system-ui,sans-serif';
+        if(x===0){ctx.textAlign='left';ctx.fillText(String(r+1),x*sq+3,head+y*sq+10)}
+        if(y===7){ctx.textAlign='right';ctx.fillText(FILES[f],(x+1)*sq-3,head+(y+1)*sq-9)}
+      }
+      for(const row of g.board())for(const p of row){
+        if(!p)continue;
+        let f=FILES.indexOf(p.square[0]), r=+p.square[1]-1;
+        if(playerColor==='b'){f=7-f;r=7-r}
+        const img=imgs.get(p.color+p.type)!;
+        ctx.drawImage(img,f*sq+sq*0.03,head+(7-r)*sq+sq*0.03,sq*0.94,sq*0.94);
+      }
+      const imgData=ctx.getImageData(0,0,canvas.width,canvas.height);
+      const data=new Uint8Array(imgData.data), width=imgData.width, height=imgData.height;
+      const palette=quantize(data,256);
+      const index=applyPalette(data,palette);
+      gif.writeFrame(index,width,height,{palette,delay:i===0||i===total-1?Math.max(delay,900):delay});
+      prog.textContent=`بيجهّز الـGIF… ${Math.round((i+1)/total*100)}%`;
+      if(i<hist.length)g.move(hist[i]);
+      await new Promise(r=>requestAnimationFrame(r));
+    }
+    gif.finish();
+    const blob=new Blob([gif.bytes()],{type:'image/gif'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download='yasmin-chess.gif';a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+    prog.textContent='✓ اتحمّل الـGIF';
+  }catch(e){console.error('GIF error',e);
+    prog.textContent='حصلت مشكلة في توليد الـGIF — جرّب تاني';
+  }finally{go.disabled=false}
+}
+
 // ---------- Wire ----------
 $('#newBtn').addEventListener('click',newGame);$('#againBtn').addEventListener('click',newGame);
 $('#levelSel').addEventListener('change',e=>{level=+(e.target as HTMLSelectElement).value;render();saveGame()});
 $('#colorSel').addEventListener('change',e=>{playerColor=(e.target as HTMLSelectElement).value as any;newGame()});
 $('#coachBtn').addEventListener('click',()=>{coach=!coach;$('#coachBtn').classList.toggle('on',coach);saveGame();updateCoach()});
-$('#undoBtn').addEventListener('click',()=>{if(thinking||reviewMode)return;game.undo();game.undo();over=false;reviewed=[];$('#endCard').style.display='none';
+$('#undoBtn').addEventListener('click',()=>{if(thinking||reviewMode)return;game.undo();game.undo();over=false;resultInfo=null;$('#resultBanner').style.display='none';reviewed=[];$('#endCard').style.display='none';
   const h=game.history({verbose:true});lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
   syncBoard(game.fen());render();saveGame();updateCoach()});
 $('#resignBtn').addEventListener('click',()=>endGame('استسلمت — فازت ياسمين'));
 $('#fsBtn').addEventListener('click',()=>{const el=document.documentElement;document.fullscreenElement?document.exitFullscreen():el.requestFullscreen?.()});
+$('#shareBtn').addEventListener('click',e=>shareGame(e.currentTarget as HTMLElement));
+$('#gifBtn').addEventListener('click',()=>{const c=$('#gifCard');c.style.display=c.style.display==='none'?'block':'none'});
+$('#gifGo').addEventListener('click',makeGif);
 $('#reviewBtn').addEventListener('click',()=>{reviewed.length?(enterReview(),renderReviewSummary(),showReviewed(-1)):runReview()});
 $('#rvFirst').addEventListener('click',()=>showReviewed(-1));
 $('#rvPrev').addEventListener('click',()=>showReviewed(reviewIdx-1));

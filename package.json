@@ -12,6 +12,7 @@
   "license": "ISC",
   "dependencies": {
     "chess.js": "^1.4.0",
+    "gifenc": "^1.0.3",
     "stockfish": "19.0.2"
   },
   "devDependencies": {
