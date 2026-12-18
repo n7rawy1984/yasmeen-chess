@@ -87,3 +87,30 @@ input[type=checkbox]{width:20px;height:20px;accent-color:#81b64c}
 #resultBanner.draw{border-color:#e8b64c}
 #resultTitle{font-size:34px;font-weight:900;line-height:1.1}
 #resultSub{color:#d8d2ca;font-size:16px;font-weight:700;margin-top:4px}
+
+/* Result flags: small, inside board */
+.badge{width:4.8%;height:4.8%;font-size:0;background:none;border:none;border-radius:0;box-shadow:none;filter:drop-shadow(0 1px 2px rgba(0,0,0,.6))}
+.badge svg{width:100%;height:100%;display:block}
+
+/* «طريقتك يا محمد» page */
+.styleCard{background:linear-gradient(160deg,#2c3a22,#262421 55%);border:1px solid #4a5d3a}
+.styleCard h4{margin:16px 0 8px;color:#b6e388}
+.styleText{line-height:1.9;font-size:15px;margin:6px 0}
+.styleText.fix{color:#ffe9a8}
+.stylePhases{display:flex;gap:8px;margin:12px 0}
+.stylePhases>div{flex:1;background:#312e2b;border-radius:10px;padding:10px;text-align:center}
+.stylePhases b{display:block;font-size:24px;color:#b6e388}
+.stylePhases span{color:#bdb8b2;font-size:13px}
+.styleMove{display:flex;gap:12px;align-items:flex-start;background:rgba(0,0,0,.22);border-radius:12px;padding:10px;margin:8px 0}
+.miniBoard{position:relative;flex:none;width:132px;height:132px;display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);border-radius:6px;overflow:hidden}
+.miniSq{display:grid;place-items:center}
+.miniSq.l{background:#eaeed2}.miniSq.d{background:#739552}
+.miniSq.hl{box-shadow:inset 0 0 0 99px rgba(247,236,89,.55)}
+.miniSq img{width:94%;height:94%}
+.miniBoard svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.styleFocus{background:#3a4a2f;border-radius:12px;padding:4px 12px 10px;margin-top:14px}
+.styleProfile{background:#312e2b;border-radius:12px;padding:4px 12px 10px;margin-top:14px}
+.drillOpts{display:flex;flex-direction:column;gap:8px;flex:1}
+.drillBtn{font-weight:800}
+.drillBtn.drillOk{background:#2e9e3f}
+.drillBtn.drillBad{background:#a33}
