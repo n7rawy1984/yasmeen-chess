@@ -1,0 +1,22 @@
+{
+  "name": "yasmin-chess",
+  "version": "1.0.0",
+  "description": "شطرنج ياسمين — Stockfish 19 Lite",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "build": "vite build && mkdir -p dist/engine && cp node_modules/stockfish/bin/stockfish-19-lite.js node_modules/stockfish/bin/stockfish-19-lite.wasm node_modules/stockfish/bin/stockfish-19-lite-single.js node_modules/stockfish/bin/stockfish-19-lite-single.wasm dist/engine/",
+    "dev": "vite"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "stockfish": "19.0.2"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
+  },
+  "private": true
+}
