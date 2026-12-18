@@ -143,6 +143,12 @@ document.querySelector('#app')!.innerHTML=`
   <button class="primary" id="styleBtn">🧭 طريقتك يا محمد</button>
   <button id="gifBtn">🎞️ تحميل GIF للمباراة</button>
  </div></div>
+ <div class="card" id="shareCard" style="display:none">
+  <div class="row" style="justify-content:space-between"><h3 style="margin:0">📤 مشاركة المباراة</h3><button id="shareClose">إغلاق ✖</button></div>
+  <p id="shareMsg" style="margin:10px 0;font-size:16px;line-height:1.7"></p>
+  <textarea id="shareText" readonly dir="auto" style="display:none;width:100%;box-sizing:border-box;min-height:130px;background:#1b1a17;color:#fff;border:1px solid #555;border-radius:8px;padding:10px;font-family:inherit;font-size:14px"></textarea>
+  <div class="row" style="margin-top:10px"><button class="primary" id="shareAppsBtn" style="display:none">مشاركة عبر التطبيقات</button></div>
+ </div>
  <div class="card" id="gifCard" style="display:none"><div class="row" style="justify-content:space-between"><h3 style="margin:0">🎞️ خيارات الـGIF</h3><button id="gifClose">⬅ عودة</button></div>
   <div class="row">
    <select id="gifContent"><option value="board">اللوحة والنقلات بس</option><option value="names">مع الأسماء والنتيجة</option></select>
@@ -880,19 +886,35 @@ function renderHistory(){const h=store.get('yc-history',[]);$('#history').innerH
 
 
 // ---------- Share game with Yasmin (chat) ----------
-async function shareGame(btn:HTMLElement){
+// Honest flow: copy to clipboard FIRST, then tell Mohamed exactly what to do.
+// Nothing is sent to the chat automatically.
+let lastShareText='';
+async function copyText(text:string):Promise<boolean>{
+  try{await navigator.clipboard.writeText(text);return true}catch{}
+  try{ // legacy fallback (older browsers / non-secure contexts)
+    const ta=document.createElement('textarea');
+    ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.focus();ta.select();
+    const ok=document.execCommand('copy');ta.remove();return ok;
+  }catch{return false}
+}
+async function shareGame(){
   const hist=game.history();
   const moves=hist.map((m,i)=>i%2===0?`${i/2+1}. ${m}`:m).join(' ');
-  const text=`يا ياسمين، دي مباراتنا (مستوى ${level}، أنا لعبت ${playerColor==='w'?'بالأبيض':'بالأسود'})${over?` — النتيجة: ${resultText}`:''}\n${moves||'(لسه مفيش نقلات)'}\nPGN: ${game.pgn()||'-'}`;
-  const done=(msg:string)=>{const old=btn.textContent;btn.textContent=msg;setTimeout(()=>btn.textContent=old,2200)};
-  try{
-    if((navigator as any).share){await (navigator as any).share({title:'مباراة شطرنج ياسمين',text});done('✓ اتبعتت');return}
-    throw new Error('no share');
-  }catch(e:any){
-    if(e&&e.name==='AbortError')return;
-    try{await navigator.clipboard.writeText(text);done('✓ اتنسخت — الصقها في الشات')}
-    catch{done('النسخ فشل — جرّب تاني')}
+  lastShareText=`يا ياسمين، دي مباراتنا (مستوى ${level}، أنا لعبت ${playerColor==='w'?'بالأبيض':'بالأسود'})${over?` — النتيجة: ${resultText}`:''}\n${moves||'(لسه مفيش نقلات)'}\nPGN: ${game.pgn()||'-'}`;
+  const cardEl=$('#shareCard'), msg=$('#shareMsg'), box=$('#shareText') as HTMLTextAreaElement, apps=$('#shareAppsBtn');
+  const copied=await copyText(lastShareText);
+  if(copied){
+    msg.textContent='اتنسخت المباراة ✅ روح لمحادثة ياسمين والصقها هناك، وهنتناقش فيها مع بعض.';
+    box.style.display='none';
+  }else{
+    msg.textContent='النسخ التلقائي ما نفعش هنا — حدّد النص اللي تحت وانسخه بنفسك، وبعدين الصقه في محادثة ياسمين.';
+    box.value=lastShareText;box.style.display='block';
   }
+  apps.style.display=(navigator as any).share?'':'none';
+  cardEl.style.display='block';
+  cardEl.scrollIntoView({behavior:'smooth',block:'nearest'});
+  if(!copied){box.focus();box.select()}
 }
 
 // ---------- GIF export (in-browser, Chess.com style) ----------
@@ -1315,7 +1337,12 @@ $('#undoBtn').addEventListener('click',()=>{if(thinking||reviewMode)return;game.
   syncBoard(game.fen());render();saveGame();updateCoach()});
 $('#resignBtn').addEventListener('click',()=>endGame('استسلمت — فازت ياسمين'));
 $('#fsBtn').addEventListener('click',()=>{const el=document.documentElement;document.fullscreenElement?document.exitFullscreen():el.requestFullscreen?.()});
-$('#shareBtn').addEventListener('click',e=>shareGame(e.currentTarget as HTMLElement));
+$('#shareBtn').addEventListener('click',()=>shareGame());
+$('#shareClose').addEventListener('click',()=>{$('#shareCard').style.display='none'});
+$('#shareAppsBtn').addEventListener('click',async()=>{
+  try{await (navigator as any).share({title:'مباراة شطرنج ياسمين',text:lastShareText})}
+  catch(e:any){if(e&&e.name!=='AbortError')$('#shareMsg').textContent='المشاركة عبر التطبيقات ما كملتش — بس المباراة لسه منسوخة ✅ الصقها في محادثة ياسمين.'}
+});
 $('#styleBtn').addEventListener('click',openStylePage);
 $('#styleBtn2')?.addEventListener('click',openStylePage);
 $('#gifBtn').addEventListener('click',()=>{const c=$('#gifCard');c.style.display=c.style.display==='none'?'block':'none'});
