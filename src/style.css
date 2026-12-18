@@ -115,3 +115,21 @@ input[type=checkbox]{width:20px;height:20px;accent-color:#81b64c}
 .drillBtn.drillOk{background:#2e9e3f}
 .drillBtn.drillBad{background:#a33}
 #toast{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);z-index:50;background:#a33;color:#fff;padding:12px 18px;border-radius:12px;font-size:15px;font-weight:700;box-shadow:0 4px 18px rgba(0,0,0,.5);max-width:92vw;text-align:center;display:none}
+
+/* Review navigation must not shift layout / scroll the page */
+#coachComment{min-height:72px;box-sizing:border-box}
+#reviewNav{min-height:58px;box-sizing:border-box}
+.moves{position:relative}
+/* «طريقتك» evidence page: errors red first, best green, boards 3x */
+.styleCard h4.errHead{color:#ff6b66}
+.styleCard h4.bestHead{color:#81b64c}
+.errHead{color:#ff6b66}
+.bestHead{color:#81b64c}
+.styleMove{flex-direction:column}
+.styleMove.err{border-inline-start:5px solid #ca3431}
+.styleMove.good{border-inline-start:5px solid #81b64c}
+.miniBoard{width:min(396px,100%);height:auto;aspect-ratio:1;margin:0 auto}
+.drillBtn{text-align:right;line-height:1.7}
+.drillBtn:disabled{opacity:.85;cursor:default}
+.styleCard{margin:10px 6px;padding:10px}
+.styleMove{padding:8px}

@@ -106,7 +106,8 @@ let clocks={w:600,b:600}, clockTimer:any=null;
 let resultInfo:{title:string;sub:string}|null=null;
 let coachLines:Line[]=[];
 let losingStreak=0; // consecutive Yasmin turns evaluated as hopelessly lost
-type Reviewed={san:string;uci:string;color:string;cls:Cls;bestSan:string;bestUci:string;fenAfter:string;fenBefore:string;evalWhite:number;mateWhite:number|null;winLoss:number;comment:string;evalBefore:number;evalAfterMover:number;piece:string;captured:string|null};
+type Reviewed={san:string;uci:string;color:string;cls:Cls;bestSan:string;bestUci:string;fenAfter:string;fenBefore:string;evalWhite:number;mateWhite:number|null;winLoss:number;comment:string;evalBefore:number;evalAfterMover:number;piece:string;captured:string|null;bestMate:number|null;mateAfterMover:number|null;depth:number;bestPv:string[];secondCp:number|null;secondUci:string;replyPv:string[]};
+let analysisDepth=0; const ANALYSIS_MS=700;
 let reviewed:Reviewed[]=[], reviewing=false, filterCls:Cls|null=null;
 let reviewMode=false, reviewIdx=-1; // -1 = start position / summary
 const $=(s:string)=>document.querySelector(s) as HTMLElement;
@@ -346,7 +347,7 @@ function render(){
     }catch(e){console.error('move click failed',e)}
   }));
   const cur=document.querySelector('#moveList span.cur') as HTMLElement|null;
-  cur?.scrollIntoView?.({block:'nearest'});
+  if(cur){const ml=$('#moveList');ml.scrollTop=Math.max(0,cur.offsetTop-ml.clientHeight/2+cur.offsetHeight/2)}
   $('#captured').textContent=hist.filter(m=>m.captured).map(m=>GLYPH[m.captured!]).join(' ');
   if(!reviewMode)$('#status').textContent=over?resultText:thinking?'ياسمين تفكر…':game.turn()===playerColor?'دورك يا محمد':'دور ياسمين';
   updateHighlights(); drawArrows(); drawBadges();
@@ -655,6 +656,7 @@ function openingName(sans:string[]){
 const VAL:Record<string,number>={p:1,n:3,b:3,r:5,q:9,k:0};
 function isSacrifice(fenAfter:string,m:any){
   if(VAL[m.piece]<=1)return false;
+  if(VAL[m.piece]-VAL[m.captured||'p']<1&&m.captured)return false; // net material given up
   const g=new Chess(fenAfter);
   return g.moves({verbose:true}).some((x:any)=>x.to===m.to&&x.captured&&VAL[x.piece]<VAL[m.piece]);
 }
@@ -683,35 +685,65 @@ async function analyzeGame(onProgress?:(done:number,total:number)=>void):Promise
   analysisPromise=(async()=>{
   try{
   const hist=game.history({verbose:true});const sans=hist.map(m=>m.san);
-  const g=new Chess();reviewed=[];
+  // Analyze each POSITION once (MultiPV=2, ANALYSIS_MS each) and reuse it:
+  // the eval after move i is exactly minus the best-line eval of position
+  // i+1 (Stockfish scores are side-to-move relative). The old code searched
+  // before (300ms) and after (220ms) separately, so the two numbers came
+  // from different searches and even the engine's own best move could show
+  // a phantom win% loss that poisoned accuracy.
+  const g=new Chess();const fens=[g.fen()];
+  for(const m of hist){g.move(m);fens.push(g.fen())}
+  const posLines:(Line[]|null)[]=[];
+  for(let i=0;i<fens.length;i++){
+    const pos=new Chess(fens[i]);
+    if(pos.isCheckmate()||pos.isStalemate()||pos.isDraw()){posLines.push(null)}
+    else posLines.push(await engine.analyze(fens[i],2,ANALYSIS_MS));
+    for(const cb of analysisProgressCbs)try{cb(Math.min(i+1,hist.length),hist.length)}catch{}
+  }
+  const depths=posLines.filter(Boolean).map(l=>l![0]?.depth||0).filter(d=>d>0);
+  analysisDepth=depths.length?Math.round(depths.reduce((a,b)=>a+b,0)/depths.length):0;
+  reviewed=[];
   for(let i=0;i<hist.length;i++){
-    const fenBefore=g.fen();
-    const lines=await engine.analyze(fenBefore,2,300);
+    const fenBefore=fens[i], fenAfter=fens[i+1];
+    const lines=posLines[i]||[];
     const best=lines[0];
     const playedUci=hist[i].from+hist[i].to+(hist[i].promotion||'');
-    g.move(hist[i]);const fenAfter=g.fen();
-    const after=await engine.analyze(fenAfter,1,220);
-    const evalAfter=after[0]?-after[0].cp:0; // mover perspective
+    const afterPos=new Chess(fenAfter);
+    let evalAfter:number, mateAfterMover:number|null;
+    if(afterPos.isCheckmate()){evalAfter=100000;mateAfterMover=0} // mover delivered mate
+    else if(afterPos.isStalemate()||afterPos.isDraw()){evalAfter=0;mateAfterMover=null}
+    else{
+      const al=(posLines[i+1]||[])[0];
+      evalAfter=al?-al.cp:0;
+      mateAfterMover=al&&al.mate!==null?-al.mate:null;
+    }
     const bestCp=best?best.cp:evalAfter;
+    const bestMate=best?best.mate:null;
     const winLoss=Math.max(0,winPct(bestCp)-winPct(evalAfter));
     const isBest=!!best&&best.move===playedUci;
     const bestSan=best?sanOf(fenBefore,best.move):hist[i].san;
+    const secondGap=lines[1]?winPct(bestCp)-winPct(lines[1].cp):null;
     let cls:Cls;
     if(i<14&&isBook(sans,i))cls='Book';
-    else if(isBest&&isSacrifice(fenAfter,hist[i])&&evalAfter>-80&&winPct(bestCp)<97)cls='Brilliant';
-    else if(isBest&&lines[1]&&winPct(bestCp)-winPct(lines[1].cp)>10&&winPct(bestCp)<97)cls='Great';
-    else if(isBest||winLoss<=1)cls='Best';
-    else if(winLoss<=3)cls='Excellent';
-    else if(winLoss<=6)cls='Good';
-    else if(winPct(bestCp)>=85&&winPct(evalAfter)<65&&winLoss<=25)cls='Miss';
+    else if(isBest&&isSacrifice(fenAfter,hist[i])&&evalAfter>-80&&winPct(bestCp)<97&&(secondGap===null||secondGap>=5))cls='Brilliant';
+    else if(isBest&&secondGap!==null&&secondGap>10&&winPct(bestCp)<97)cls='Great';
+    else if(isBest||winLoss<=0.1)cls='Best';
+    else if(winLoss<=2)cls='Excellent';
+    else if(winLoss<=5)cls='Good';
+    // Miss = a forced mate / clearly winning chance was available and the
+    // played move let it slip to roughly equal (not to losing — that is a
+    // Blunder). The old cap (winLoss<=25) mislabeled missed mates as Blunders.
+    else if(((bestMate!==null&&bestMate>0&&!(mateAfterMover!==null&&mateAfterMover>=0)&&winPct(evalAfter)<90)
+      ||(winPct(bestCp)>=90&&winPct(evalAfter)>=35&&winPct(evalAfter)<65)))cls='Miss';
     else if(winLoss<=10)cls='Inaccuracy';
     else if(winLoss<=20)cls='Mistake';
     else cls='Blunder';
     const whiteSign=hist[i].color==='w'?1:-1;
+    const replyPv=(posLines[i+1]||[])[0]?.pv||[];
     reviewed.push({san:hist[i].san,uci:playedUci,color:hist[i].color,cls,bestSan,bestUci:best?best.move:'',fenAfter,fenBefore,
-      evalWhite:evalAfter*whiteSign,mateWhite:after[0]&&after[0].mate!==null?-after[0].mate*whiteSign:null,winLoss,
-      comment:commentFor(cls,hist[i].san,bestSan,isBest),evalBefore:bestCp,evalAfterMover:evalAfter,piece:hist[i].piece,captured:hist[i].captured||null});
-    for(const cb of analysisProgressCbs)try{cb(i+1,hist.length)}catch{}
+      evalWhite:evalAfter*whiteSign,mateWhite:mateAfterMover!==null?mateAfterMover*whiteSign:null,winLoss,
+      comment:commentFor(cls,hist[i].san,bestSan,isBest),evalBefore:bestCp,evalAfterMover:evalAfter,piece:hist[i].piece,captured:hist[i].captured||null,
+      bestMate,mateAfterMover,depth:best?.depth||0,bestPv:best?.pv||[],secondCp:lines[1]?lines[1].cp:null,secondUci:lines[1]?lines[1].move:'',replyPv});
   }
   filterCls=null;
   return reviewed.length===hist.length;
@@ -719,8 +751,6 @@ async function analyzeGame(onProgress?:(done:number,total:number)=>void):Promise
     console.error('analyzeGame failed',e);
     return false;
   }finally{
-    // Always release the lock: a stuck `reviewing=true` used to kill every
-    // later Review/«طريقتك» click until a full page refresh.
     reviewing=false;analysisPromise=null;
   }
   })();
@@ -745,8 +775,11 @@ async function runReview(){
   }
 }
 function accuracy(color:string){
-  const r=reviewed.filter(x=>x.color===color&&x.cls!=='Book');
-  if(!r.length)return 100;
+  // Lichess per-move accuracy from win% loss, simple mean over ALL of the
+  // player's moves (Book moves included: they carry a real winLoss, and
+  // excluding them inflated the number). -1 = no moves to judge.
+  const r=reviewed.filter(x=>x.color===color);
+  if(!r.length)return -1;
   const per=r.map(x=>Math.max(0,Math.min(100,103.1668*Math.exp(-0.04354*x.winLoss)-3.1669)));
   return Math.round(per.reduce((a,b)=>a+b,0)/per.length*10)/10;
 }
@@ -765,13 +798,13 @@ function renderReviewSummary(){
   const opp=playerColor==='w'?'b':'w';
   const opening=openingName(game.history());
   let h=`<div class="rvSummary" dir="ltr">
-    <div class="rvAcc"><div class="rvAccNum">${accuracy(playerColor)}</div><div class="rvAccLbl">محمد<br>Accuracy</div></div>
+    <div class="rvAcc"><div class="rvAccNum">${accuracy(playerColor)<0?'—':accuracy(playerColor)}</div><div class="rvAccLbl">محمد<br>Accuracy</div></div>
     <div class="rvMid">${opening?`<div class="rvOpening">${opening}</div>`:''}<div class="muted">Tap a classification,<br>then tap a move</div></div>
-    <div class="rvAcc"><div class="rvAccNum">${accuracy(opp)}</div><div class="rvAccLbl">ياسمين<br>Accuracy</div></div>
+    <div class="rvAcc"><div class="rvAccNum">${accuracy(opp)<0?'—':accuracy(opp)}</div><div class="rvAccLbl">ياسمين<br>Accuracy</div></div>
   </div>
   <table class="rvTable" dir="ltr"><tr><th></th><th>محمد</th><th>ياسمين</th></tr>
   ${CLASSES.map(c=>`<tr class="click${filterCls===c?' on':''}" data-cls="${c}"><td class="rvCls"><span class="clsIcon" style="background:${CLS_META[c].color}">${CLS_META[c].icon}</span> ${c}</td><td>${cnt(c,playerColor)}</td><td>${cnt(c,opp)}</td></tr>`).join('')}
-  </table><div id="filterList">`;
+  </table><div class="muted" dir="ltr" style="text-align:center;padding:6px 0">Stockfish 19 Lite · MultiPV 2 · ${ANALYSIS_MS}ms/position · avg depth ${analysisDepth}</div><div id="filterList">`;
   if(filterCls){
     const items=reviewed.map((r,i)=>r.cls===filterCls?`<button class="coachMove" data-i="${i}"><span class="clsIcon" style="background:${CLS_META[r.cls].color}">${CLS_META[r.cls].icon}</span><b dir="ltr">${Math.floor(i/2)+1}${r.color==='b'?'…':'.'} ${r.san}</b><span class="muted" dir="ltr">${r.color===playerColor?'محمد':'ياسمين'} · Best was ${r.bestSan}</span></button>`:'').join('');
     h+=items||'<p class="muted">لا نقلات من هذا التصنيف</p>';
@@ -785,6 +818,7 @@ function renderReviewSummary(){
 }
 function showReviewed(i:number){
   if(!reviewed.length)return;
+  const keepY=window.scrollY; // arrows must never move the page
   i=Math.max(-1,Math.min(reviewed.length-1,i));
   const prev=reviewIdx; reviewIdx=i; selected=null;
   if(i===-1){
@@ -806,6 +840,7 @@ function showReviewed(i:number){
   }
   $('#rvCount').textContent=`${i+1} / ${reviewed.length}`;
   render();
+  if(Math.abs(window.scrollY-keepY)>1)window.scrollTo(0,keepY);
 }
 function setEvalBar(cpWhite:number,mateWhite:number|null){
   const pct=mateWhite!==null?(mateWhite>0?100:0):winPct(cpWhite);
@@ -945,31 +980,77 @@ function miniBoard(fen:string,arrowUci:string,playedUci?:string){
     arrow=`<svg viewBox="0 0 800 800"><defs><marker id="mah${x1}${y1}${x2}${y2}" markerWidth="3" markerHeight="3" refX="1.5" refY="1.5" orient="auto"><path d="M0,0 L3,1.5 L0,3 z" fill="#2e9e3f"/></marker></defs><line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="#2e9e3f" stroke-width="20" stroke-opacity=".85" stroke-linecap="round" marker-end="url(#mah${x1}${y1}${x2}${y2})"/></svg>`;}
   return `<div class="miniBoard" dir="ltr">${cells}${arrow}</div>`;
 }
-type Pattern={key:string;label:string;think:string;fix:string};
+type Pattern={key:string;label:string;think:string;fix:string;fact:string};
 function classifyMistake(r:Reviewed,idx:number):Pattern{
   const before=new Chess(r.fenBefore), after=new Chess(r.fenAfter);
   const to=r.uci.slice(2,4);
   const phase=idx<20?'opening':(after.board().flat().filter(Boolean).length<=12?'endgame':'middle');
-  // missed mate / check
-  if(r.bestSan.includes('#')&&!r.san.includes('#'))return{key:'missed-mate',label:'فاتك كش مات',think:'عقلك هنا ركّز على نقلة عادية ونسي يدور على الكشات الأول، ففاتتك نهاية فورية للماتش.',fix:'التغيير الحقيقي: قبل أي نقلة اسأل: فيه كش؟ فيه أسر؟ فيه تهديد؟ بالترتيب ده كل مرة.'};
-  // hung piece: opponent can capture the moved piece profitably
+  const bestMove=(()=>{try{const g=new Chess(r.fenBefore);return g.move({from:r.bestUci.slice(0,2),to:r.bestUci.slice(2,4),promotion:r.bestUci[4]||'q'})}catch{return null}})();
+  if(r.bestMate!==null&&r.bestMate>0&&!(r.mateAfterMover!==null&&r.mateAfterMover>=0))
+    return{key:'missed-mate',label:'فاتك كش مات',fact:`النقلة الصحيحة ${r.bestSan} كانت كش مات في ${r.bestMate}، ونقلتك ${r.san} أنهت التهديد.`,
+      think:'غالبًا لم تتحقق من الكشات المتاحة قبل اختيار النقلة.',
+      fix:'قاعدة عملية: قبل أي نقلة افحص بالترتيب: كشات، أسر، تهديدات. الكش المات لا ينتظر.'};
   const oppCaps=after.moves({verbose:true}).filter((m:any)=>m.to===to&&m.captured);
   const movedVal=VAL[r.piece]||0;
+  const cheapest=oppCaps.length?oppCaps.reduce((a:any,b:any)=>VAL[a.piece]<=VAL[b.piece]?a:b):null;
   const hung=oppCaps.some((m:any)=>VAL[m.piece]<movedVal)||(oppCaps.length>0&&movedVal>=3&&r.evalAfterMover<r.evalBefore-150);
-  if(r.captured&&hung)return{key:'bait',label:'أكلت طُعم',think:`عقلك هنا شاف الأسر وفرح بيه، ونسي يسأل: القطعة اللي أكلت بيها هتتاكل هي كمان ولا لأ؟`,fix:'التغيير الحقيقي: قبل ما تأكل، بص على المربع اللي هتقف عليه: مين بيهاجمه ومين بيحميك؟'};
-  if(hung)return{key:'hanging',label:'قطعة من غير حماية',think:`عقلك هنا حرّك الـ${PIECE_AR[r.piece]} لهدف في دماغك، ونسي إنها واقفة في مرمى الخصم من غير حماية كفاية.`,fix:'التغيير الحقيقي: بعد ما تختار النقلة، اعمل فحص أمان سريع: القطعة دي محمية؟ الخصم يقدر يأكلها ببلاش؟'};
-  // missed free capture
-  const bestMove=(()=>{try{const g=new Chess(r.fenBefore);return g.move({from:r.bestUci.slice(0,2),to:r.bestUci.slice(2,4),promotion:r.bestUci[4]||'q'})}catch{return null}})();
-  if(bestMove?.captured&&!r.captured&&(VAL[bestMove.captured]>=3))return{key:'missed-free',label:'فاتتك قطعة ببلاش',think:'عقلك هنا كان مشغول بخطتك، ونسي يبص على قطع الخصم اللي واقفة من غير حماية.',fix:'التغيير الحقيقي: في بداية دورك امسح اللوحة بعينك: إيه القطع اللي مش محمية عند الخصم؟'};
-  // king safety
+  if(r.captured&&hung&&cheapest)
+    return{key:'bait',label:'أسر يخسر مادة',fact:`أسرتَ ${PIECE_AR[r.captured]} (قيمتها ${VAL[r.captured]}) بال${PIECE_AR[r.piece]} (قيمته ${movedVal}) على ${to}، والخصم يستطيع أسره بال${PIECE_AR[cheapest.piece]} من ${cheapest.from}. صافي المادة ضدك.`,
+      think:'غالبًا حسبتَ قيمة ما تأسره ولم تحسب قيمة القطعة التي ستقف على المربع.',
+      fix:'قاعدة عملية: قبل أي أسر احسب الصافي: قيمة المأسور ناقص قيمة قطعتك إن أُسرت على نفس المربع.'};
+  if(hung&&cheapest)
+    return{key:'hanging',label:'قطعة بلا حماية كافية',fact:`ال${PIECE_AR[r.piece]} على ${to} (قيمته ${movedVal}) مهدد بال${PIECE_AR[cheapest.piece]} من ${cheapest.from}، وحمايته لا تعوّض قيمته.`,
+      think:'غالبًا ركّزتَ على هدف النقلة ولم تتحقق من أمان القطعة بعد وصولها.',
+      fix:'قاعدة عملية: بعد اختيار النقلة وقبل تنفيذها اسأل: هل تستطيع قطعة أرخص أسر قطتي على مربع الوصول؟'};
+  if(bestMove?.captured&&!r.captured&&(VAL[bestMove.captured]>=3))
+    return{key:'missed-free',label:'أسر مجاني فاتك',fact:`النقلة الصحيحة ${r.bestSan} تأسر ${PIECE_AR[bestMove.captured]} (قيمته ${VAL[bestMove.captured]})، ونقلتك لم تأسر شيئًا.`,
+      think:'غالبًا تابعتَ خطتك دون مسح قطع الخصم غير المحمية.',
+      fix:'قاعدة عملية: في بداية دورك امسح قطع الخصم: أي قطعة بلا حماية وتحت هجومك؟'};
   const kingSq=findKing(before,playerColor);
   if(r.piece==='p'&&kingSq&&Math.abs(FILES.indexOf(to[0])-FILES.indexOf(kingSq[0]))<=1&&Math.abs(+to[1]-+kingSq[1])<=2&&phase!=='endgame')
-    return{key:'king-safety',label:'ضعّفت أمان الملك',think:'عقلك هنا دفع العسكري اللي قدام ملكك عشان يكسب مساحة، ونسي إن العساكر دي هي سور الملك.',fix:'التغيير الحقيقي: عساكر الملك ما تتحركش إلا لسبب قوي واضح، وكل فتحة جنب الملك لازم تتحسب.'};
-  if(phase==='opening'&&(r.piece==='q'||idx>=10&&!game.history().some(s=>s.startsWith('O-O'))))
-    return{key:'development',label:'استعجال قبل التطوير',think:'عقلك هنا استعجل الهجوم قبل ما يطوّر قطعه ويأمّن ملكه، فالهجوم بقى من غير سند.',fix:'التغيير الحقيقي: في الافتتاح: طوّر الحصان والفيل، بيّت، وبعدين فكّر في الهجوم.'};
-  if(phase==='endgame')return{key:'endgame',label:'ضعف في النهاية',think:'عقلك هنا لعب النهاية زي وسط اللعب، ونسي إن الملك في النهاية قطعة هجومية والعسكري اللي بيعدّي هو البطل.',fix:'التغيير الحقيقي: في النهاية قرّب ملكك للوسط، ادفع العسكري الحر، وحط القلعة ورا العسكري اللي بيعدّي.'};
-  if(r.san.includes('+'))return{key:'empty-check',label:'كش من غير خطة',think:'عقلك هنا ادّى كش عشان الكش نفسه، ونسي يسأل: بعد الكش ده هكسب إيه؟',fix:'التغيير الحقيقي: الكش لازم يخدم هدف: يكسب مادة، يطرد الملك، أو يفتح هجوم. غير كده طوّر قطعة.'};
-  return{key:'calculation',label:'حساب ناقص',think:'عقلك هنا شاف أول نقلة من الفكرة، ونسي يكمل حساب رد الخصم عليها قبل ما يلعبها.',fix:'التغيير الحقيقي: احسب نقلتك ورد الخصم ونقلتك اللي بعدها — ٣ نقلات لقدام على الأقل في المواقف التكتيكية.'};
+    return{key:'king-safety',label:'إضعاف غطاء الملك',fact:`حرّكتَ عسكريًا بجوار ملكك على ${kingSq} إلى ${to} قبل نهاية اللعب، فانفتح مربع/قطر قرب الملك.`,
+      think:'غالبًا طلبتَ مساحة أو طردتَ قطعة دون حساب ثمن فتح غطاء الملك.',
+      fix:'قاعدة عملية: عسكري غطاء الملك لا يتحرك إلا إذا كان الربح محسوبًا بالخطوط، لا بالإحساس.'};
+  if(phase==='opening'&&(r.piece==='q'||idx>=10&&!game.history().some(s2=>s2.startsWith('O-O'))))
+    return{key:'development',label:'نقلة قبل اكتمال التطوير',fact:`في النقلة ${Math.floor(idx/2)+1} ${r.piece==='q'?'حرّكتَ الوزير':'لم تكن قد بيّتَّ بعد'}، والتقييم انخفض ${Math.round(r.winLoss)} نقطة مئوية.`,
+      think:'غالبًا بدأتَ عملية هجومية قبل إخراج القطع الصغيرة وتأمين الملك.',
+      fix:'قاعدة عملية: في الافتتاح كل نقلة يجب أن تطوّر قطعة أو تبيّت أو تسيطر على الوسط، ما لم يوجد تكتيك محسوب.'};
+  if(phase==='endgame')
+    return{key:'endgame',label:'خطأ نهاية لعب',fact:`في نهاية اللعب انخفض تقييمك من ${fmtEval(r.evalBefore,r.bestMate)} إلى ${fmtEval(r.evalAfterMover,r.mateAfterMover)} بهذه النقلة.`,
+      think:'غالبًا عاملتَ الموقف بمنطق وسط اللعب، حيث الملك مختبئ والعسكري بطيء.',
+      fix:'قاعدة عملية: في النهاية الملك قطعة هجومية: قرّبه للوسط، وادفع العسكري الحر، والقلعة خلف العسكري المتقدم.'};
+  if(r.san.includes('+'))
+    return{key:'empty-check',label:'كش بلا مكسب محسوب',fact:`أعطيتَ كشًا بـ${r.san} وانخفض تقييمك ${Math.round(r.winLoss)} نقطة مئوية؛ الرد الأقوى للخصم يبدأ بـ${pvSan(r.fenAfter,r.replyPv.slice(0,3))||'—'}.`,
+      think:'غالبًا اخترتَ الكش لأنه كش، دون حساب ما بعده.',
+      fix:'قاعدة عملية: الكش مبرر فقط إذا كسب مادة أو وقتًا أو أجبر الملك على مربع أسوأ — احسب الرد قبل إعطائه.'};
+  return{key:'calculation',label:'حساب لم يكتمل',fact:`الرد الأقوى للخصم بعد نقلتك: ${pvSan(r.fenAfter,r.replyPv.slice(0,4))||'—'}، وهو ما أنزل التقييم إلى ${fmtEval(r.evalAfterMover,r.mateAfterMover)}.`,
+    think:'غالبًا حسبتَ نقلتك ولم تحسب أفضل رد للخصم عليها.',
+    fix:'قاعدة عملية: في المواقف التكتيكية احسب ٣ طبقات: نقلتي، أفضل رد، ردي عليه — قبل التنفيذ.'};
+}
+function fmtEval(cp:number,mate:number|null){
+  if(mate!==null)return mate>0?`مات لصالحك في ${mate}`:mate<0?`مات ضدك في ${-mate}`:'كش مات';
+  return (cp>=0?'+':'')+(cp/100).toFixed(2);
+}
+function materialDiffFen(fen:string,color:string){
+  let d=0;for(const row of new Chess(fen).board())for(const pc of row)if(pc)
+    d+=(pc.color===color?1:-1)*PIECE_CP[pc.type];
+  return d/100;
+}
+function describeMove(fen:string,uci:string){
+  try{
+    const g=new Chess(fen);
+    const m=g.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]||'q'});
+    if(!m)return uci;
+    let t:string;
+    if(m.san.startsWith('O-O-O'))t='التبييت الطويل';
+    else if(m.san.startsWith('O-O'))t='التبييت القصير';
+    else if(m.captured)t=`ال${PIECE_AR[m.piece]} يأكل ال${PIECE_AR[m.captured]} على ${m.to}`;
+    else t=`ال${PIECE_AR[m.piece]} إلى ${m.to}`;
+    if(m.promotion)t+=` ويترقّى إلى ${PIECE_AR[m.promotion]}`;
+    if(m.san.includes('#'))t+=' — كش مات';
+    else if(m.san.includes('+'))t+=' — كش';
+    return `${t} (${m.san})`;
+  }catch{return uci}
 }
 function phaseAccuracy(moves:Reviewed[]){
   if(!moves.length)return null;
@@ -1000,89 +1081,171 @@ function renderStylePage(){
   const card=$('#styleCard');
   const mine=reviewed.map((r,i)=>({...r,idx:i})).filter(r=>r.color===playerColor);
   const acc=accuracy(playerColor);
-  const blunders=mine.filter(r=>r.cls==='Blunder').length, mistakes=mine.filter(r=>r.cls==='Mistake').length;
-  const inacc=mine.filter(r=>r.cls==='Inaccuracy'||r.cls==='Miss').length;
-  const great=mine.filter(r=>['Brilliant','Great','Best'].includes(r.cls)).length;
-  const captures=mine.filter(r=>r.captured).length, checks=mine.filter(r=>r.san.includes('+')||r.san.includes('#')).length;
-  const castled=mine.some(r=>r.san.startsWith('O-O'));
-  const queenEarly=mine.filter(r=>r.piece==='q'&&r.idx<14).length;
+  const cnt=(c:Cls)=>mine.filter(r=>r.cls===c).length;
   const opening=openingName(game.history());
-  const worst=[...mine].filter(r=>r.winLoss>=6).sort((a,b)=>b.winLoss-a.winLoss).slice(0,3);
-  const bestMoves=[...mine].filter(r=>r.cls!=='Book'&&r.winLoss<=3).sort((a,b)=>
-    (['Brilliant','Great','Best','Excellent'].indexOf(a.cls)-['Brilliant','Great','Best','Excellent'].indexOf(b.cls))||a.idx-b.idx).slice(0,3);
+  const worst=[...mine].filter(r=>r.winLoss>=5).sort((a,b)=>b.winLoss-a.winLoss).slice(0,3);
+  const bestMoves=[...mine].filter(r=>r.cls!=='Book'&&r.winLoss<=2).sort((a,b)=>
+    (['Brilliant','Great','Best','Excellent'].indexOf(a.cls)-['Brilliant','Great','Best','Excellent'].indexOf(b.cls))||b.evalBefore-a.evalBefore).slice(0,3);
   const patterns=worst.map(r=>({r,p:classifyMistake(r,r.idx)}));
   const phaseOf=(r:any)=>r.idx<20?'opening':(new Chess(r.fenAfter).board().flat().filter(Boolean).length<=12?'endgame':'middle');
-  const phases={opening:phaseAccuracy(mine.filter(r=>phaseOf(r)==='opening')),
-    middle:phaseAccuracy(mine.filter(r=>phaseOf(r)==='middle')),
-    endgame:phaseAccuracy(mine.filter(r=>phaseOf(r)==='endgame'))};
-  // style summary from real data
-  const traits:string[]=[];
-  traits.push(captures>=Math.max(3,mine.length/4)?'أسلوبك هجومي وبتحب الاشتباك والأسر، ودي روح مقاتل حلوة':'أسلوبك حذر وبتفضّل البناء الهادي قبل الاشتباك');
-  if(checks>=3)traits.push('بتدور على الكشات وبتضغط على ملك الخصم');
-  if(queenEarly>=2)traits.push('بس بتطلّع الوزير بدري شوية وده بيعرّضه للمطاردة');
-  if(!castled&&mine.length>=10)traits.push('وملكك فضل في الوسط من غير تبييت، ودي نقطة لازم تتظبط');
-  if(blunders===0&&mistakes<=1)traits.push('والأجمل إنك لعبت من غير غلطات كبيرة تقريبًا، ده تركيز أبطال');
-  else if(blunders>=2)traits.push('مشكلتك مش في الفهم، مشكلتك في لحظات سرحان قليلة بتكلّفك كتير');
+  const phaseStat=(k:string)=>{const ms=mine.filter(r=>phaseOf(r)===k);return{v:phaseAccuracy(ms),n:ms.length}};
+  const phases={opening:phaseStat('opening'),middle:phaseStat('middle'),endgame:phaseStat('endgame')};
+  const avgLoss=mine.length?mine.reduce((a,r)=>a+r.winLoss,0)/mine.length:0;
+  const castleMove=mine.find(r=>r.san.startsWith('O-O'));
+  const queenEarly=mine.filter(r=>r.piece==='q'&&r.idx<14).length;
   const focus=patterns.length?patterns[0].p:null;
-  const focusText=focus?`${focus.label} — ${focus.fix.replace('التغيير الحقيقي: ','')}`:'العب بنفس التركيز، وراجع كل ماتش كده وهتلاقي مستواك بيطلع';
-  // profile across games (dedupe by pgn)
+  // profile across games (dedupe by pgn) — numbers only
   const profile=store.get('yc-style-profile',{games:[]});
   const key=game.pgn()+'|'+playerColor;
-  const entry={key,date:new Date().toISOString(),acc,patterns:patterns.map(x=>x.p.key),phases,focus:focus?.key||'none'};
+  const entry={key,date:new Date().toISOString(),acc,patterns:patterns.map(x=>x.p.key),
+    phases:{opening:phases.opening.v,middle:phases.middle.v,endgame:phases.endgame.v},focus:focus?.key||'none'};
   const gi=profile.games.findIndex((g:any)=>g.key===key);
   if(gi>=0)profile.games[gi]=entry;else profile.games.push(entry);
   profile.games=profile.games.slice(-50);store.set('yc-style-profile',profile);
   const patCount:Record<string,number>={};
   for(const g of profile.games)for(const k of g.patterns||[])patCount[k]=(patCount[k]||0)+1;
   const topPat=Object.entries(patCount).sort((a,b)=>b[1]-a[1])[0];
-  const PAT_AR:Record<string,string>={'missed-mate':'فاتك كش مات','bait':'أكل الطُعم','hanging':'قطع من غير حماية','missed-free':'قطع ببلاش فاتتك','king-safety':'أمان الملك','development':'الاستعجال قبل التطوير','endgame':'النهايات','empty-check':'كش من غير خطة','calculation':'الحساب الناقص'};
+  const PAT_AR:Record<string,string>={'missed-mate':'كش مات فائت','bait':'أسر يخسر مادة','hanging':'قطعة بلا حماية','missed-free':'أسر مجاني فائت','king-safety':'إضعاف غطاء الملك','development':'قبل اكتمال التطوير','endgame':'أخطاء النهاية','empty-check':'كش بلا مكسب','calculation':'حساب لم يكتمل'};
   const accTrend=profile.games.slice(-5).map((g:any)=>g.acc).join(' ← ');
-  const bestWhy=(r:any)=>{
-    if(r.san.includes('#'))return'دي كش مات، نهاية نظيفة وحاسمة.';
-    if(r.san.startsWith('O-O'))return'تبييت في وقته: أمّنت ملكك ووصّلت قلاعك، أساس علمي سليم.';
-    if(r.captured)return`أسر محسوب: كسبت مادة من غير ما تضعف موقعك، والمحرك شايفها من أفضل النقلات.`;
-    if(r.san.includes('+'))return'كش له هدف: ضغطت على الملك وكسبت وقت أو موقع.';
-    if(r.idx<16)return'تطوير سليم: قطعة جديدة دخلت اللعب وسيطرت على الوسط، زي ما الكتب بتقول.';
-    return'نقلة هادية وصح: حسّنت موقعك من غير مخاطرة، والمحرك موافق عليها تمامًا.';
-  };
+  const lbl=(r:any)=>`${Math.floor(r.idx/2)+1}${r.color==='b'?'…':'.'} ${r.san}`;
+  const numbers=(r:any)=>`قبل النقلة: أفضل تقييم متاح <b dir="ltr">${fmtEval(r.evalBefore,r.bestMate)}</b> (فرصة فوز ${Math.round(winPct(r.evalBefore))}٪). بعد نقلتك: <b dir="ltr">${fmtEval(r.evalAfterMover,r.mateAfterMover)}</b> (فرصة فوز ${Math.round(winPct(r.evalAfterMover))}٪). الخسارة: <b>${r.winLoss.toFixed(1)}</b> نقطة مئوية${r.bestMate===null&&r.mateAfterMover===null?`، أي <b>${Math.abs(Math.round((r.evalBefore-r.evalAfterMover)/10)/10)}</b> عسكري تقريبًا`:''}.`;
+  // 1) Summary: measurements only, no trait claims
   let h=`${styleHead}
-  <p class="styleText">${over?'':'ده تحليل الماتش لحد دلوقتي، وكمل لعب وارجع اقرأ تاني. '}${traits.join('، ')}. دقتك <b>${acc}%</b>${opening?` في افتتاح <b dir="ltr">${opening}</b>`:''}، لعبت <b>${great}</b> نقلة من الأفضل، وغلطاتك الكبيرة <b>${blunders}</b> والمتوسطة <b>${mistakes}</b> والصغيرة <b>${inacc}</b>. انت بتتقدم يا محمد، وكل ماتش بيعلّمك حاجة جديدة عن عقلك 🌱</p>
+  <p class="styleText">${over?'':'تحليل حتى النقلة الحالية. '}الدقة <b>${acc<0?'—':acc+'٪'}</b> على <b>${mine.length}</b> نقلة لك${opening?`، الافتتاح <b dir="ltr">${opening}</b>`:''}. متوسط خسارة النقلة <b>${avgLoss.toFixed(1)}</b> نقطة مئوية. التصنيفات: Best/Great/Brilliant ‏<b>${cnt('Best')+cnt('Brilliant')+cnt('Great')}</b>، Excellent ‏<b>${cnt('Excellent')}</b>، Good ‏<b>${cnt('Good')}</b>، Inaccuracy ‏<b>${cnt('Inaccuracy')}</b>، Miss ‏<b>${cnt('Miss')}</b>، Mistake ‏<b>${cnt('Mistake')}</b>، Blunder ‏<b>${cnt('Blunder')}</b>. التبييت: <b>${castleMove?'في النقلة '+lbl(castleMove):'لم يحدث'}</b>. نقلات الوزير قبل النقلة ٨: <b>${queenEarly}</b>.</p>
+  <p class="muted" dir="ltr">Stockfish 19 Lite · MultiPV 2 · ${ANALYSIS_MS}ms/position · avg depth ${analysisDepth}</p>
   <div class="stylePhases">
-    <div><b>${phases.opening??'—'}%</b><span>الافتتاح</span></div>
-    <div><b>${phases.middle??'—'}%</b><span>وسط اللعب</span></div>
-    <div><b>${phases.endgame??'—'}%</b><span>النهاية</span></div>
+    <div><b>${phases.opening.v===null?'—':phases.opening.v+'٪'}</b><span>الافتتاح (${phases.opening.n} نقلة)</span></div>
+    <div><b>${phases.middle.v===null?'—':phases.middle.v+'٪'}</b><span>وسط اللعب (${phases.middle.n} نقلة)</span></div>
+    <div><b>${phases.endgame.v===null?'—':phases.endgame.v+'٪'}</b><span>النهاية (${phases.endgame.n} نقلة)</span></div>
   </div>`;
-  if(bestMoves.length){
-    h+=`<h4>⭐ أحسن نقلاتك — دي كانت تمام</h4>`;
-    for(const r of bestMoves)h+=`<div class="styleMove">${miniBoard(r.fenBefore,r.uci)}<div><b dir="ltr">${Math.floor(r.idx/2)+1}${r.color==='b'?'…':'.'} ${r.san}</b> <span class="clsIcon" style="background:${CLS_META[r.cls].color}">${CLS_META[r.cls].icon}</span><p class="styleText">${bestWhy(r)}</p></div></div>`;
-  }
+  // 2) Errors FIRST, red
   if(patterns.length){
-    h+=`<h4>🔍 أكتر نقلات غلط — وعقلك فكّر إزاي</h4>`;
-    for(const {r,p} of patterns)h+=`<div class="styleMove">${miniBoard(r.fenBefore,r.bestUci,r.uci)}<div><b dir="ltr">${Math.floor(r.idx/2)+1}${r.color==='b'?'…':'.'} ${r.san}</b> <span class="muted">الصح كان</span> <b dir="ltr">${r.bestSan}</b> <span class="muted">(السهم الأخضر)</span><p class="styleText"><b>${p.label}:</b> ${p.think}</p><p class="styleText fix">${p.fix}</p></div></div>`;
+    h+=`<h4 class="errHead">🔴 أكبر الأخطاء — بالأرقام والسبب</h4>`;
+    for(const {r,p} of patterns){
+      h+=`<div class="styleMove err">${miniBoard(r.fenBefore,r.bestUci,r.uci)}<div>
+      <b class="errHead" dir="ltr">${lbl(r)}</b> <span class="clsIcon" style="background:${CLS_META[r.cls].color}">${CLS_META[r.cls].icon}</span>
+      <span class="muted">${r.cls} · الصحيحة:</span> <b dir="ltr">${r.bestSan}</b> <span class="muted">(السهم الأخضر، والمربعات الصفراء نقلتك)</span>
+      <p class="styleText"><b>${p.label}.</b> ${p.fact}</p>
+      <p class="styleText">${numbers(r)}</p>
+      <p class="styleText">لماذا ${r.bestSan} أفضل؟ خط المحرك: <b dir="ltr">${pvSan(r.fenBefore,r.bestPv.slice(0,5))}</b> وينتهي بتقييم <b dir="ltr">${fmtEval(r.evalBefore,r.bestMate)}</b> لصالحك.</p>
+      <p class="styleText">الاستنتاج المحتمل: ${p.think}</p>
+      <p class="styleText fix">${p.fix}</p></div></div>`;
+    }
   }else{
-    h+=`<p class="styleText">مفيش غلطات كبيرة في الماتش ده يا بطل 🎉 ده مستوى يفرّح.</p>`;
+    h+=`<h4 class="errHead">🔴 أكبر الأخطاء</h4><p class="styleText">لا نقلة خسرت ٥ نقاط مئوية أو أكثر في هذه المباراة (أكبر خسارة: ${mine.length?Math.max(...mine.map(r=>r.winLoss)).toFixed(1):'—'}).</p>`;
   }
-  h+=`<div class="styleFocus"><h4>🎯 تركيزك في الماتش الجاي — حاجة واحدة بس</h4><p class="styleText">${focusText}</p></div>`;
-  // drill from worst mistake
+  // 3) Best moves, green, evidence-based
+  if(bestMoves.length){
+    h+=`<h4 class="bestHead">🟢 أفضل نقلاتك — لماذا كانت صحيحة</h4>`;
+    for(const r of bestMoves){
+      const matB=materialDiffFen(r.fenBefore,playerColor), matA=materialDiffFen(r.fenAfter,playerColor);
+      const facts:string[]=[];
+      if(r.san.includes('#'))facts.push('كش مات: انتهت المباراة فورًا');
+      if(r.san.startsWith('O-O'))facts.push('بيّتَّ فخرج الملك من الوسط واتصلت القلعتان');
+      if(r.captured)facts.push(`أسرتَ ${PIECE_AR[r.captured]} وتغيّر فارق المادة من ${matB>0?'+':''}${matB} إلى ${matA>0?'+':''}${matA}`);
+      if(r.san.includes('+')&&!r.san.includes('#'))facts.push('كش أجبر الخصم على الرد بدل تنفيذ خطته');
+      facts.push(`حافظتَ على التقييم عند <b dir="ltr">${fmtEval(r.evalAfterMover,r.mateAfterMover)}</b> (خسارة ${r.winLoss.toFixed(1)} نقطة فقط)`);
+      if(r.secondCp!==null&&winPct(r.evalBefore)-winPct(r.secondCp)>=5)
+        facts.push(`وكانت أفضل من ثاني أفضل نقلة بـ${Math.round(winPct(r.evalBefore)-winPct(r.secondCp))} نقطة مئوية، أي لم تكن بديهية`);
+      h+=`<div class="styleMove good">${miniBoard(r.fenBefore,r.uci)}<div>
+      <b class="bestHead" dir="ltr">${lbl(r)}</b> <span class="clsIcon" style="background:${CLS_META[r.cls].color}">${CLS_META[r.cls].icon}</span>
+      <span class="muted">${r.cls}</span>
+      <p class="styleText">${facts.join('؛ ')}. خط المحرك بعدها: <b dir="ltr">${pvSan(r.fenBefore,r.bestPv.slice(0,5))}</b>.</p></div></div>`;
+    }
+  }
+  // 4) One focus, justified by the biggest error / recurring pattern
+  if(focus){
+    const sameCount=patterns.filter(x=>x.p.key===focus.key).length;
+    h+=`<div class="styleFocus"><h4>🎯 تركيز واحد للمباراة القادمة</h4>
+    <p class="styleText"><b>${focus.label}</b> — ظهرت في ${sameCount} من أكبر ${patterns.length} أخطاء هنا${topPat&&topPat[0]===focus.key?`، وهي الأكثر تكرارًا في ملفك (${topPat[1]} مرة)`:''}. ${focus.fix}</p></div>`;
+  }
+  // 5) Drill: hardest position, choices hidden until ready, one locked answer
   if(patterns.length){
     const r=patterns[0].r;
-    const g=new Chess(r.fenBefore);
-    const legal=g.moves({verbose:true}).filter((m:any)=>(m.from+m.to+(m.promotion||''))!==r.bestUci&&(m.from+m.to+(m.promotion||''))!==r.uci);
-    const decoy=legal.length?legal[Math.floor(legal.length/2)]:null;
-    const opts=[{san:r.bestSan,ok:true},{san:r.san,ok:false},...(decoy?[{san:decoy.san,ok:false}]:[])];
-    // deterministic shuffle by move index
-    opts.sort((a,b)=>((a.san.charCodeAt(0)+r.idx)%3)-((b.san.charCodeAt(0)+r.idx)%3));
-    h+=`<h4>🏋️ تمرين من غلطتك نفسها</h4><p class="styleText">ده الموقف قبل غلطتك. دورك: إيه النقلة الصح؟</p>
-    <div class="styleMove">${miniBoard(r.fenBefore,'')}<div class="drillOpts">${opts.map(o=>`<button class="drillBtn" data-ok="${o.ok?1:0}" dir="ltr">${o.san}</button>`).join('')}<p class="styleText" id="drillMsg"></p></div></div>`;
+    h+=`<h4>🏋️ تمرين صعب — من أكبر خطأ في المباراة</h4>
+    <p class="styleText">الموقف قبل نقلة <b dir="ltr">${lbl(r)}</b>، ودورك أنت (${playerColor==='w'?'الأبيض':'الأسود'}). ادرس اللوحة كما في مباراة حقيقية. الاختيارات مخفية حتى تضغط الزر، وبعدها إجابة واحدة نهائية لا يمكن تغييرها أو تجربة غيرها.</p>
+    <div class="styleMove">${miniBoard(r.fenBefore,'')}
+      <div class="drillOpts">
+        <button class="primary" id="drillReady">أنا جاهز أجاوب</button>
+        <div id="drillChoices" style="display:none"></div>
+        <p class="styleText" id="drillMsg"></p>
+      </div></div>`;
   }
-  h+=`<div class="styleProfile"><h4>📈 ملف أسلوبك عبر المباريات</h4>
-  <p class="styleText">حلّلنا <b>${profile.games.length}</b> ${profile.games.length===1?'ماتش':'ماتشات'} لحد دلوقتي. دقتك الأخيرة: <b dir="ltr">${accTrend}</b>.${topPat?` أكتر نمط بيتكرر عندك: <b>${PAT_AR[topPat[0]]||topPat[0]}</b> (${topPat[1]} مرة) — وده بالظبط اللي هنشتغل عليه سوا لحد ما يختفي.`:' لسه بنجمع أنماطك، كل ماتش هيوضح الصورة أكتر.'}</p></div>`;
+  h+=`<div class="styleProfile"><h4>📈 ملفك عبر المباريات</h4>
+  <p class="styleText">مباريات محللة: <b>${profile.games.length}</b>. آخر دقّات: <b dir="ltr">${accTrend}</b>.${topPat?` أكثر نمط خطأ تكرارًا: <b>${PAT_AR[topPat[0]]||topPat[0]}</b> (${topPat[1]} مرة في أكبر الأخطاء).`:' لا نمط متكرر بعد.'}</p></div>`;
+  if(acc>=70||cnt('Blunder')===0)
+    h+=`<p class="styleText">رقم يستحق التقدير فعلًا: ${cnt('Blunder')===0?'صفر Blunder في هذه المباراة':`دقة ${acc}٪`}.</p>`;
   card.innerHTML=h;
-  card.querySelectorAll('.drillBtn').forEach(el=>el.addEventListener('click',()=>{
-    const msg=$('#drillMsg');
-    if((el as HTMLElement).dataset.ok==='1'){msg.innerHTML='✅ صح يا بطل! كده عقلك شافها. المرة الجاية هتشوفها في الماتش نفسه.';(el as HTMLElement).classList.add('drillOk')}
-    else{msg.innerHTML='❌ دي نفس الغلطة أو قريبة منها. بص على القطع اللي مش محمية والتهديدات، وجرّب تاني.';(el as HTMLElement).classList.add('drillBad')}
-  }));
+  if(patterns.length)wireDrill(patterns[0].r,patterns[0].p);
+}
+
+// Drill: best move + the played blunder + a deceptive capture/check that the
+// engine proves losing. Options stay hidden until «أنا جاهز أجاوب», then one
+// locked answer; correctness and numbers are revealed only after answering.
+function wireDrill(r:any,p:Pattern){
+  const readyBtn=document.getElementById('drillReady') as HTMLButtonElement|null;
+  const box=document.getElementById('drillChoices');
+  const msg=document.getElementById('drillMsg');
+  if(!readyBtn||!box||!msg)return;
+  type Opt={uci:string;evalCp:number;mate:number|null;ok:boolean};
+  let prepared:Promise<Opt[]>|null=null;
+  const prepare=():Promise<Opt[]>=>{
+    if(prepared)return prepared;
+    prepared=(async()=>{
+      const opts:Opt[]=[
+        {uci:r.bestUci,evalCp:r.evalBefore,mate:r.bestMate,ok:true},
+        {uci:r.uci,evalCp:r.evalAfterMover,mate:r.mateAfterMover,ok:false},
+      ];
+      // Deceptive candidates: captures and checks first (they LOOK strong),
+      // each verified by the engine; keep one that loses clearly vs best.
+      const g=new Chess(r.fenBefore);
+      const legal=g.moves({verbose:true})
+        .filter((m:any)=>{const u=m.from+m.to+(m.promotion||'');return u!==r.bestUci&&u!==r.uci})
+        .sort((a:any,b:any)=>((b.captured?VAL[b.captured]:0)+(b.san.includes('+')?2:0))-((a.captured?VAL[a.captured]:0)+(a.san.includes('+')?2:0)))
+        .slice(0,8);
+      let decoy:Opt|null=null, fallback:Opt|null=null;
+      for(const m of legal){
+        const uci=m.from+m.to+(m.promotion||'');
+        const g2=new Chess(r.fenBefore);g2.move(m);
+        let ev:number, mate:number|null;
+        if(g2.isCheckmate()){ev=100000;mate=0}
+        else if(g2.isStalemate()||g2.isDraw()){ev=0;mate=null}
+        else{const l=await engine.analyze(g2.fen(),1,350);ev=l[0]?-l[0].cp:0;mate=l[0]&&l[0].mate!==null?-l[0].mate:null}
+        const opt={uci,evalCp:ev,mate,ok:false};
+        if(!fallback||ev<fallback.evalCp)fallback=opt;
+        if(winPct(r.evalBefore)-winPct(ev)>=15&&(m.captured||m.san.includes('+'))){decoy=opt;break}
+      }
+      const third=decoy||fallback;
+      if(third)opts.push(third);
+      // deterministic shuffle so the correct answer is not always first
+      opts.sort((a,b)=>((a.uci.charCodeAt(0)*7+a.uci.charCodeAt(2)+r.idx)%5)-((b.uci.charCodeAt(0)*7+b.uci.charCodeAt(2)+r.idx)%5));
+      return opts;
+    })();
+    return prepared;
+  };
+  prepare(); // evaluate decoys in the background while he studies the board
+  let shown=false, answered=false;
+  readyBtn.addEventListener('click',async()=>{
+    if(shown)return;shown=true;
+    readyBtn.disabled=true;readyBtn.textContent='بحضّر الاختيارات…';
+    const opts=await prepare();
+    readyBtn.style.display='none';
+    box.style.display='flex';box.style.flexDirection='column';box.style.gap='8px';
+    box.innerHTML=opts.map((o,i)=>`<button class="drillBtn" data-i="${i}">${describeMove(r.fenBefore,o.uci)}</button>`).join('');
+    box.querySelectorAll('.drillBtn').forEach(el=>el.addEventListener('click',()=>{
+      if(answered)return;answered=true; // one final answer, locked
+      const chosen=opts[+(el as HTMLElement).dataset.i!];
+      box.querySelectorAll('.drillBtn').forEach((b,j)=>{
+        (b as HTMLButtonElement).disabled=true;
+        if(opts[j].ok)b.classList.add('drillOk');
+        else if(b===el)b.classList.add('drillBad');
+      });
+      const correct=opts.find(o=>o.ok)!;
+      msg.innerHTML=chosen.ok
+        ?`✅ صح. ${describeMove(r.fenBefore,correct.uci)} تقييمها <b dir="ltr">${fmtEval(correct.evalCp,correct.mate)}</b> (فرصة فوز ${Math.round(winPct(correct.evalCp))}٪). خط المحرك: <b dir="ltr">${pvSan(r.fenBefore,r.bestPv.slice(0,5))}</b>. ${p.fix}`
+        :`❌ خطأ، والإجابة مقفلة. اختيارك تقييمه <b dir="ltr">${fmtEval(chosen.evalCp,chosen.mate)}</b> (فرصة فوز ${Math.round(winPct(chosen.evalCp))}٪)، والصحيحة ${describeMove(r.fenBefore,correct.uci)} بتقييم <b dir="ltr">${fmtEval(correct.evalCp,correct.mate)}</b> (فرصة فوز ${Math.round(winPct(correct.evalCp))}٪) — فرق ${Math.round(winPct(correct.evalCp)-winPct(chosen.evalCp))} نقطة مئوية. ${p.fact} ${p.fix}`;
+    }));
+  });
 }
 
 // ---------- Wire ----------
