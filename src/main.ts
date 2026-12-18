@@ -286,27 +286,52 @@ function render(){
   updateHighlights(); drawArrows(); drawBadges();
 }
 
+// ---------- Save / restore (simplest: one key, one JSON) ----------
+function saveGame(){try{localStorage.setItem('yc-game',JSON.stringify({
+  pgn:game.pgn(),playerColor,level,clocks,coach,over,resultText,lastMove}))}catch{}}
+function loadGame():boolean{
+  try{
+    const s=JSON.parse(localStorage.getItem('yc-game')||'null');
+    if(!s||typeof s.pgn!=='string')return false;
+    const g=new Chess(); if(s.pgn)g.loadPgn(s.pgn);
+    game=g; playerColor=s.playerColor==='b'?'b':'w';
+    level=[400,600,800,1000,1200,1400].includes(s.level)?s.level:800;
+    clocks={w:+s.clocks?.w||600,b:+s.clocks?.b||600};
+    coach=!!s.coach; over=!!s.over; resultText=s.resultText||'';
+    const h=game.history({verbose:true});
+    lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
+    selected=null;reviewed=[];reviewMode=false;reviewIdx=-1;coachLines=[];
+    ($('#levelSel') as HTMLSelectElement).value=String(level);
+    ($('#colorSel') as HTMLSelectElement).value=playerColor;
+    $('#coachBtn').classList.toggle('on',coach);
+    $('#endCard').style.display=over?'block':'none';
+    if(over)$('#endTitle').textContent=resultText;
+    buildSquares();syncBoard(game.fen());startClock();render();
+    return true;
+  }catch{return false}
+}
+
 // ---------- Game flow ----------
 function startClock(){clearInterval(clockTimer);clockTimer=setInterval(()=>{
   if(over||reviewMode)return;
-  clocks[game.turn()]-=0.25;
+  clocks[game.turn()]-=0.25; saveGame();
   if(clocks[game.turn()]<=0){endGame(game.turn()===playerColor?'انتهى وقتك — فازت ياسمين':'انتهى وقت ياسمين — فزت يا محمد 🎉');return}
   renderClocks();
 },250)}
 function newGame(){
   game=new Chess();over=false;resultText='';selected=null;lastMove=null;reviewed=[];reviewMode=false;reviewIdx=-1;filterCls=null;clocks={w:600,b:600};coachLines=[];coachSeq++;
   $('#endCard').style.display='none';$('#reviewBox').innerHTML='';exitReviewUI();
-  buildSquares(); syncBoard(game.fen()); startClock(); render(); maybeYasmin(); updateCoach();
+  buildSquares(); syncBoard(game.fen()); startClock(); render(); saveGame(); maybeYasmin(); updateCoach();
 }
 function endGame(text:string){if(over)return;over=true;resultText=text;$('#endTitle').textContent=text;$('#endCard').style.display='block';
-  const hist=store.get('yc-history',[]);hist.unshift({date:new Date().toISOString(),result:text,moves:game.history().join(' '),level});store.set('yc-history',hist.slice(0,50));renderHistory();render();}
+  const hist=store.get('yc-history',[]);hist.unshift({date:new Date().toISOString(),result:text,moves:game.history().join(' '),level});store.set('yc-history',hist.slice(0,50));renderHistory();render();saveGame();}
 function checkEnd(){if(game.isCheckmate()){endGame(game.turn()===playerColor?'كش مات — فازت ياسمين':'كش مات — فزت يا محمد 🎉');return true}
   if(game.isDraw()||game.isStalemate()){endGame('تعادل 🤝');return true}return false}
 function applyMove(m:any){
   lastMove={from:m.from,to:m.to};
   syncBoard(game.fen(),m.from+m.to+(m.promotion||''));
   sound(game.inCheck()?'check':m.captured?'capture':(m.flags?.includes('k')||m.flags?.includes('q'))?'castle':'move');
-  render();
+  render(); saveGame();
 }
 function tryMove(from:string,to:string,promo='q'):boolean{
   if(over||thinking||reviewMode||game.turn()!==playerColor)return false;
@@ -595,12 +620,12 @@ function renderHistory(){const h=store.get('yc-history',[]);$('#history').innerH
 
 // ---------- Wire ----------
 $('#newBtn').addEventListener('click',newGame);$('#againBtn').addEventListener('click',newGame);
-$('#levelSel').addEventListener('change',e=>{level=+(e.target as HTMLSelectElement).value;render()});
+$('#levelSel').addEventListener('change',e=>{level=+(e.target as HTMLSelectElement).value;render();saveGame()});
 $('#colorSel').addEventListener('change',e=>{playerColor=(e.target as HTMLSelectElement).value as any;newGame()});
-$('#coachBtn').addEventListener('click',()=>{coach=!coach;$('#coachBtn').classList.toggle('on',coach);updateCoach()});
+$('#coachBtn').addEventListener('click',()=>{coach=!coach;$('#coachBtn').classList.toggle('on',coach);saveGame();updateCoach()});
 $('#undoBtn').addEventListener('click',()=>{if(thinking||reviewMode)return;game.undo();game.undo();over=false;reviewed=[];$('#endCard').style.display='none';
   const h=game.history({verbose:true});lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
-  syncBoard(game.fen());render();updateCoach()});
+  syncBoard(game.fen());render();saveGame();updateCoach()});
 $('#resignBtn').addEventListener('click',()=>endGame('استسلمت — فازت ياسمين'));
 $('#fsBtn').addEventListener('click',()=>{const el=document.documentElement;document.fullscreenElement?document.exitFullscreen():el.requestFullscreen?.()});
 $('#reviewBtn').addEventListener('click',()=>{reviewed.length?(enterReview(),renderReviewSummary(),showReviewed(-1)):runReview()});
@@ -612,5 +637,5 @@ $('#rvExit').addEventListener('click',()=>{exitReviewUI();syncBoard(game.fen());
 $('#tabGame').addEventListener('click',()=>{$('#gameTab').style.display='';$('#trainTab').style.display='none';$('#tabGame').classList.add('on');$('#tabTrain').classList.remove('on');render()});
 $('#tabTrain').addEventListener('click',()=>{$('#gameTab').style.display='none';$('#trainTab').style.display='';$('#tabTrain').classList.add('on');$('#tabGame').classList.remove('on');renderPlan();renderHistory()});
 
-renderPlan();renderHistory();newGame();
+renderPlan();renderHistory();if(!loadGame())newGame();
 engine.init().then(()=>{render();maybeYasmin();updateCoach()});
