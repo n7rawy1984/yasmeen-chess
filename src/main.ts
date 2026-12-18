@@ -175,7 +175,7 @@ function makePiece(sq:string,type:string,color:string):PieceEl{
 function pieceAt(sq:string){for(const p of pieces.values())if(p.sq===sq)return p;return null}
 function removePiece(p:PieceEl,fade:boolean){
   for(const [id,v] of pieces)if(v===p)pieces.delete(id);
-  if(fade){p.el.classList.add('captured');setTimeout(()=>p.el.remove(),40)}else p.el.remove();
+  if(fade){p.el.classList.add('captured');setTimeout(()=>p.el.remove(),90)}else p.el.remove();
 }
 let settleInstant=false; // set when a dragged piece is dropped on its target
 /** Reconcile DOM pieces with a FEN. If animUci given, that piece slides. */
@@ -527,7 +527,7 @@ function moveDrag(e:PointerEvent){
   const {x,y}=sqXY(dragSq);
   const dx=e.clientX-r.left-(x*size+size/2), dy=e.clientY-r.top-(y*size+size/2);
   if(Math.abs(dx)+Math.abs(dy)>6)dragMoved=true;
-  dragEl.style.transform=`translate(${dx}px,${dy}px)`;
+  dragEl.style.transform=`translate(${dx}px,${dy}px) scale(1.03)`;
 }
 wrap.addEventListener('pointermove',e=>{if(dragEl)moveDrag(e)});
 function endDrag(e:PointerEvent){
