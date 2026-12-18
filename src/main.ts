@@ -110,12 +110,14 @@ type Reviewed={san:string;uci:string;color:string;cls:Cls;bestSan:string;bestUci
 let analysisDepth=0; const ANALYSIS_MS=700;
 let reviewed:Reviewed[]=[], reviewing=false, filterCls:Cls|null=null;
 let reviewMode=false, reviewIdx=-1; // -1 = start position / summary
+let currentTab='game', styleKey=''; // which tab is open; style page rendered for which game state
 const $=(s:string)=>document.querySelector(s) as HTMLElement;
 const store={get(k:string,d:any){try{return JSON.parse(localStorage.getItem(k)||'')??d}catch{return d}},set(k:string,v:any){localStorage.setItem(k,JSON.stringify(v))}};
 
 document.querySelector('#app')!.innerHTML=`
 <header><h1>♟️ شطرنج ياسمين</h1><div class="engine" id="engineName">Stockfish…</div></header>
 <main id="gameTab">
+ <div id="boardBlock">
  <div class="bar"><div class="avatar"><img alt="ياسمين" src="/yasmin.svg"></div><div class="who"><div class="nm">ياسمين <span class="sub" id="lvlLbl"></span></div><div class="sub" id="status">دورك يا محمد</div></div><div class="clock" id="clockTop">10:00</div></div>
  <div id="boardRow">
   <div id="evalBar" style="display:none"><div id="evalWhite"></div><div id="evalLbl">0.0</div></div>
@@ -130,6 +132,7 @@ document.querySelector('#app')!.innerHTML=`
  <div id="coachComment" style="display:none"></div>
  <div class="bar"><div class="avatar me"><img alt="محمد" src="/mohamed.svg"></div><div class="who"><div class="nm">محمد</div><div class="sub" id="captured"></div></div><div class="clock on" id="clockBot">10:00</div></div>
  <div id="resultBanner" style="display:none"><div id="resultTitle" dir="ltr"></div><div id="resultSub" dir="ltr"></div></div>
+ </div>
  <div class="panel"><div class="row">
   <button class="primary" id="newBtn">مباراة جديدة</button>
   <select id="levelSel">${[400,600,800,1000,1200,1400].map(l=>`<option ${l===800?'selected':''} value="${l}">مستوى ${l}</option>`).join('')}</select>
@@ -146,10 +149,19 @@ document.querySelector('#app')!.innerHTML=`
    <select id="gifSpeed"><option value="900">بطيء</option><option value="500" selected>متوسط</option><option value="250">سريع</option></select>
    <button class="primary" id="gifGo">تحميل GIF</button>
   </div><div class="muted" id="gifProg" style="margin-top:8px"></div></div>
- <div class="card styleCard" id="styleCard" style="display:none"></div>
  <div class="card" id="coachCard" style="display:none"><h3>🎓 أفضل 3 نقلات — بكامل قوة المحرك</h3><div id="coachList" class="muted">يحسب…</div></div>
- <div class="card" id="endCard" style="display:none"><h3 id="endTitle"></h3><div class="row"><button class="primary" id="reviewBtn">Game Review · تحليل المباراة</button><button class="primary" id="styleBtn2">🧭 طريقتك يا محمد</button><button id="againBtn">مباراة جديدة</button></div><div id="reviewBox"></div></div>
  <div class="card"><h3>النقلات</h3><div class="moves" id="moveList"></div></div>
+</main>
+<main id="reviewTab" style="display:none">
+ <div id="boardSlotReview"></div>
+ <div class="card" id="reviewCard">
+  <div class="row" style="justify-content:space-between"><h3 style="margin:0">📊 تحليل المباراة · Game Review</h3><button id="reviewBack">⬅ المباراة</button></div>
+  <div class="row" style="margin:8px 0"><button class="primary" id="reviewBtn">بدء / تحديث التحليل</button><button class="primary" id="styleBtn2">🧭 طريقتك يا محمد</button><button id="againBtn">مباراة جديدة</button></div>
+  <div id="reviewBox"><p class="muted">لسه مفيش تحليل — اضغط «بدء / تحديث التحليل» وتظهر هنا الدقة وإحصاءات التصنيفات للاعبين.</p></div>
+ </div>
+</main>
+<main id="styleTab" style="display:none">
+ <div class="card styleCard" id="styleCard"></div>
 </main>
 <main id="trainTab" style="display:none">
  <div class="panel"><button class="primary" id="trainBack">⬅ عودة للمباراة</button></div>
@@ -158,7 +170,7 @@ document.querySelector('#app')!.innerHTML=`
  <div class="card"><h3>جاهزية النادي والبطولة</h3><div id="ready"></div></div>
  <div class="card"><h3>مبارياتي المحفوظة</h3><div id="history" class="muted"></div></div>
 </main>
-<nav class="tabs"><button id="tabGame" class="on">♟️ المباراة</button><button id="tabTrain">🎓 التدريب</button></nav>`;
+<nav class="tabs"><button id="tabGame" class="on">♟️ المباراة</button><button id="tabReview">📊 التحليل</button><button id="tabStyle">🧭 طريقتك</button><button id="tabTrain">🎓 التدريب</button></nav>`;
 
 // ---------- Sound (soft, synthesized) ----------
 let audioCtx:AudioContext|null=null;
@@ -333,17 +345,16 @@ function render(){
     const i=+(el as HTMLElement).dataset.i!;
     try{
       if(reviewed.length===game.history().length&&reviewed.length){
-        if(!reviewMode){enterReview();renderReviewSummary()}
+        showTab('review',false);
+        if(!reviewMode)enterReview();
+        renderReviewSummary();
         showReviewed(i);
       }else{
         // No analysis yet: run it (with visible progress) instead of doing
         // nothing, then jump straight to the tapped move.
-        $('#endCard').style.display='block';
-        if(!over)$('#endTitle').textContent='تحليل المباراة لحد دلوقتي';
         await runReview();
         if(reviewed.length)showReviewed(i);
       }
-      $('#boardWrap').scrollIntoView({behavior:'smooth',block:'center'});
     }catch(e){console.error('move click failed',e)}
   }));
   const cur=document.querySelector('#moveList span.cur') as HTMLElement|null;
@@ -371,8 +382,7 @@ function loadGame():boolean{
     ($('#levelSel') as HTMLSelectElement).value=String(level);
     ($('#colorSel') as HTMLSelectElement).value=playerColor;
     $('#coachBtn').classList.toggle('on',coach);
-    $('#endCard').style.display=over?'block':'none';
-    if(over){$('#endTitle').textContent=resultText;showResultBanner()}
+    if(over)showResultBanner()
     buildSquares();syncBoard(game.fen());startClock();render();
     return true;
   }catch{return false}
@@ -387,7 +397,7 @@ function startClock(){clearInterval(clockTimer);clockTimer=setInterval(()=>{
 },250)}
 function newGame(){
   game=new Chess();losingStreak=0;over=false;resultText='';resultInfo=null;$('#resultBanner').style.display='none';selected=null;lastMove=null;reviewed=[];reviewMode=false;reviewIdx=-1;filterCls=null;clocks={w:600,b:600};coachLines=[];coachSeq++;
-  $('#endCard').style.display='none';$('#reviewBox').innerHTML='';exitReviewUI();
+  $('#reviewBox').innerHTML='<p class="muted">لسه مفيش تحليل — اضغط «بدء / تحديث التحليل» وتظهر هنا الدقة وإحصاءات التصنيفات للاعبين.</p>';exitReviewUI();styleKey='';
   buildSquares(); syncBoard(game.fen()); startClock(); render(); saveGame(); maybeYasmin(); updateCoach();
 }
 function showResultBanner(){
@@ -397,7 +407,7 @@ function showResultBanner(){
   $('#resultBanner').style.display='block';
   $('#resultBanner').className=resultInfo.title==='You Won!'?'win':resultInfo.title==='Draw'?'draw':'lose';
 }
-function endGame(text:string,reason?:string){if(over)return;over=true;resultText=text;$('#endTitle').textContent=text;$('#endCard').style.display='block';
+function endGame(text:string,reason?:string){if(over)return;over=true;resultText=text;
   const mate=game.isCheckmate();
   const winnerColor:string|null=mate?(game.turn()==='w'?'b':'w')
     :text.includes('فزت')?playerColor:text.includes('فازت ياسمين')?(playerColor==='w'?'b':'w'):null;
@@ -762,12 +772,13 @@ async function ensureReviewed(onProgress?:(done:number,total:number)=>void):Prom
 }
 async function runReview(){
   invalidateCoach(); // free the engine queue for the analysis
+  showTab('review',false);
   $('#reviewBox').innerHTML='<p class="muted">يحلّل Stockfish كل نقلة…</p>';
   try{
     const ok=await ensureReviewed((d,t)=>{$('#reviewBox').innerHTML=`<p class="muted">يحلّل… ${d}/${t}</p><div class="rvProg"><div style="width:${d/t*100}%"></div></div>`});
     if(!ok||!reviewed.length)throw new Error('analysis incomplete');
     enterReview(); renderReviewSummary(); showReviewed(-1); render();
-    $('#reviewNav').scrollIntoView({behavior:'smooth',block:'center'});
+    window.scrollTo({top:0,behavior:'smooth'});
   }catch(e){
     console.error('runReview failed',e);
     $('#reviewBox').innerHTML='<p class="styleText">حصلت مشكلة في التحليل يا محمد، حقك عليّا 🙏</p><button class="primary" id="reviewRetry">حاول التحليل تاني</button>';
@@ -1057,10 +1068,12 @@ function phaseAccuracy(moves:Reviewed[]){
   const per=moves.map(x=>Math.max(0,Math.min(100,103.1668*Math.exp(-0.04354*x.winLoss)-3.1669)));
   return Math.round(per.reduce((a,b)=>a+b,0)/per.length);
 }
-const styleHead=`<div class="row" style="justify-content:space-between"><h3 style="margin:0">🧭 طريقتك يا محمد</h3><button data-close-style>⬅ عودة للمباراة</button></div>`;
+const styleHead=`<div class="row" style="justify-content:space-between"><h3 style="margin:0">🧭 طريقتك يا محمد</h3><span class="row"><button data-open-review>📊 التحليل والإحصاءات</button><button data-close-style>⬅ المباراة</button></span></div>`;
+function styleStateKey(){return game.pgn()+'|'+playerColor+'|'+over}
 async function openStylePage(){
-  const card=$('#styleCard');card.style.display='block';
-  card.scrollIntoView({behavior:'smooth',block:'start'});
+  styleKey=styleStateKey();
+  showTab('style',false);
+  const card=$('#styleCard');
   const hist=game.history({verbose:true});
   const myMovesCount=hist.filter(m=>m.color===playerColor).length;
   if(myMovesCount<4){card.innerHTML=`${styleHead}<p class="styleText">لسه بدري يا بطل 🌱 العب كام نقلة كمان (٤ على الأقل) وأنا أقرأ أسلوبك من الماتش نفسه وأقولك عقلك بيفكر إزاي وإيه التغيير الحقيقي اللي يرقّيك.</p>`;return}
@@ -1070,7 +1083,7 @@ async function openStylePage(){
     const ok=await ensureReviewed((d,t)=>{const el=document.getElementById('styleProg');if(el)el.style.width=(d/t*100)+'%'});
     if(!ok||!reviewed.length)throw new Error('analysis incomplete');
     renderStylePage();
-    card.scrollIntoView({behavior:'smooth',block:'start'});
+    window.scrollTo({top:0,behavior:'smooth'});
   }catch(e){
     console.error('openStylePage failed',e);
     card.innerHTML=`${styleHead}<p class="styleText">حصلت مشكلة وأنا بحلّل أسلوبك يا محمد، حقك عليّا 🙏</p><button class="primary" id="styleRetry">حاول تاني</button>`;
@@ -1094,6 +1107,13 @@ function renderStylePage(){
   const castleMove=mine.find(r=>r.san.startsWith('O-O'));
   const queenEarly=mine.filter(r=>r.piece==='q'&&r.idx<14).length;
   const focus=patterns.length?patterns[0].p:null;
+  // Drill ALWAYS exists: from the biggest error, or — when Mohamed played
+  // near-best throughout (e.g. learning mode) — from the hardest position:
+  // largest winLoss, then largest gap between best and second-best move.
+  const gapOf=(r:any)=>r.secondCp===null?0:winPct(r.evalBefore)-winPct(r.secondCp);
+  const drillR=patterns.length?patterns[0].r
+    :[...mine].filter(r=>r.bestUci).sort((a,b)=>(b.winLoss-a.winLoss)||(gapOf(b)-gapOf(a)))[0];
+  const drillP=patterns.length?patterns[0].p:(drillR?classifyMistake(drillR,drillR.idx):null);
   // profile across games (dedupe by pgn) — numbers only
   const profile=store.get('yc-style-profile',{games:[]});
   const key=game.pgn()+'|'+playerColor;
@@ -1118,6 +1138,22 @@ function renderStylePage(){
     <div><b>${phases.middle.v===null?'—':phases.middle.v+'٪'}</b><span>وسط اللعب (${phases.middle.n} نقلة)</span></div>
     <div><b>${phases.endgame.v===null?'—':phases.endgame.v+'٪'}</b><span>النهاية (${phases.endgame.n} نقلة)</span></div>
   </div>`;
+  // 1.5) Drill FIRST and unmissable — never buried, never absent
+  if(drillR&&drillP){
+    h+=`<div class="drillCard" id="drillSection"><h4>🏋️ التمرين الصعب — ابدأ من هنا يا محمد</h4>
+    <p class="styleText">${patterns.length
+      ?`الموقف قبل أكبر خطأ في المباراة، نقلة <b dir="ltr">${lbl(drillR)}</b>، ودورك أنت (${playerColor==='w'?'الأبيض':'الأسود'}).`
+      :`مفيش خطأ كبير في المباراة دي (أكبر خسارة ${drillR.winLoss.toFixed(1)} نقطة)، فالتمرين من أصعب موقف فيها: قبل نقلة <b dir="ltr">${lbl(drillR)}</b>، ودورك أنت (${playerColor==='w'?'الأبيض':'الأسود'})، والفارق بين أفضل نقلة وثاني أفضل نقلة كان ${Math.round(gapOf(drillR))} نقطة مئوية.`}
+    ادرس اللوحة كما في مباراة حقيقية. الاختيارات مخفية حتى تضغط الزر، وبعدها إجابة واحدة نهائية لا يمكن تغييرها أو تجربة غيرها.</p>
+    <div class="styleMove">${miniBoard(drillR.fenBefore,'')}
+      <div class="drillOpts">
+        <button class="primary" id="drillReady">أنا جاهز أجاوب</button>
+        <div id="drillChoices" style="display:none"></div>
+        <p class="styleText" id="drillMsg"></p>
+      </div></div></div>`;
+  }else{
+    h+=`<div class="drillCard" id="drillSection"><h4>🏋️ التمرين الصعب</h4><p class="styleText">التمرين يظهر هنا بعد تحليل مباراة فيها نقلات كفاية منك.</p></div>`;
+  }
   // 2) Errors FIRST, red
   if(patterns.length){
     h+=`<h4 class="errHead">🔴 أكبر الأخطاء — بالأرقام والسبب</h4>`;
@@ -1159,24 +1195,12 @@ function renderStylePage(){
     h+=`<div class="styleFocus"><h4>🎯 تركيز واحد للمباراة القادمة</h4>
     <p class="styleText"><b>${focus.label}</b> — ظهرت في ${sameCount} من أكبر ${patterns.length} أخطاء هنا${topPat&&topPat[0]===focus.key?`، وهي الأكثر تكرارًا في ملفك (${topPat[1]} مرة)`:''}. ${focus.fix}</p></div>`;
   }
-  // 5) Drill: hardest position, choices hidden until ready, one locked answer
-  if(patterns.length){
-    const r=patterns[0].r;
-    h+=`<h4>🏋️ تمرين صعب — من أكبر خطأ في المباراة</h4>
-    <p class="styleText">الموقف قبل نقلة <b dir="ltr">${lbl(r)}</b>، ودورك أنت (${playerColor==='w'?'الأبيض':'الأسود'}). ادرس اللوحة كما في مباراة حقيقية. الاختيارات مخفية حتى تضغط الزر، وبعدها إجابة واحدة نهائية لا يمكن تغييرها أو تجربة غيرها.</p>
-    <div class="styleMove">${miniBoard(r.fenBefore,'')}
-      <div class="drillOpts">
-        <button class="primary" id="drillReady">أنا جاهز أجاوب</button>
-        <div id="drillChoices" style="display:none"></div>
-        <p class="styleText" id="drillMsg"></p>
-      </div></div>`;
-  }
   h+=`<div class="styleProfile"><h4>📈 ملفك عبر المباريات</h4>
   <p class="styleText">مباريات محللة: <b>${profile.games.length}</b>. آخر دقّات: <b dir="ltr">${accTrend}</b>.${topPat?` أكثر نمط خطأ تكرارًا: <b>${PAT_AR[topPat[0]]||topPat[0]}</b> (${topPat[1]} مرة في أكبر الأخطاء).`:' لا نمط متكرر بعد.'}</p></div>`;
   if(acc>=70||cnt('Blunder')===0)
     h+=`<p class="styleText">رقم يستحق التقدير فعلًا: ${cnt('Blunder')===0?'صفر Blunder في هذه المباراة':`دقة ${acc}٪`}.</p>`;
   card.innerHTML=h;
-  if(patterns.length)wireDrill(patterns[0].r,patterns[0].p);
+  if(drillR&&drillP)wireDrill(drillR,drillP);
 }
 
 // Drill: best move + the played blunder + a deceptive capture/check that the
@@ -1192,10 +1216,8 @@ function wireDrill(r:any,p:Pattern){
   const prepare=():Promise<Opt[]>=>{
     if(prepared)return prepared;
     prepared=(async()=>{
-      const opts:Opt[]=[
-        {uci:r.bestUci,evalCp:r.evalBefore,mate:r.bestMate,ok:true},
-        {uci:r.uci,evalCp:r.evalAfterMover,mate:r.mateAfterMover,ok:false},
-      ];
+      const opts:Opt[]=[{uci:r.bestUci,evalCp:r.evalBefore,mate:r.bestMate,ok:true}];
+      if(r.uci!==r.bestUci)opts.push({uci:r.uci,evalCp:r.evalAfterMover,mate:r.mateAfterMover,ok:false});
       // Deceptive candidates: captures and checks first (they LOOK strong),
       // each verified by the engine; keep one that loses clearly vs best.
       const g=new Chess(r.fenBefore);
@@ -1203,7 +1225,8 @@ function wireDrill(r:any,p:Pattern){
         .filter((m:any)=>{const u=m.from+m.to+(m.promotion||'');return u!==r.bestUci&&u!==r.uci})
         .sort((a:any,b:any)=>((b.captured?VAL[b.captured]:0)+(b.san.includes('+')?2:0))-((a.captured?VAL[a.captured]:0)+(a.san.includes('+')?2:0)))
         .slice(0,8);
-      let decoy:Opt|null=null, fallback:Opt|null=null;
+      const need=3-opts.length;
+      const deceptive:Opt[]=[], evaluated:Opt[]=[];
       for(const m of legal){
         const uci=m.from+m.to+(m.promotion||'');
         const g2=new Chess(r.fenBefore);g2.move(m);
@@ -1212,11 +1235,12 @@ function wireDrill(r:any,p:Pattern){
         else if(g2.isStalemate()||g2.isDraw()){ev=0;mate=null}
         else{const l=await engine.analyze(g2.fen(),1,350);ev=l[0]?-l[0].cp:0;mate=l[0]&&l[0].mate!==null?-l[0].mate:null}
         const opt={uci,evalCp:ev,mate,ok:false};
-        if(!fallback||ev<fallback.evalCp)fallback=opt;
-        if(winPct(r.evalBefore)-winPct(ev)>=15&&(m.captured||m.san.includes('+'))){decoy=opt;break}
+        evaluated.push(opt);
+        if(winPct(r.evalBefore)-winPct(ev)>=15&&(m.captured||m.san.includes('+')))deceptive.push(opt);
+        if(deceptive.length>=need)break;
       }
-      const third=decoy||fallback;
-      if(third)opts.push(third);
+      const pool=[...deceptive,...evaluated.filter(o=>!deceptive.includes(o)).sort((a,b)=>a.evalCp-b.evalCp)];
+      for(const o of pool){if(opts.length>=3)break;if(!opts.some(x=>x.uci===o.uci))opts.push(o)}
       // deterministic shuffle so the correct answer is not always first
       opts.sort((a,b)=>((a.uci.charCodeAt(0)*7+a.uci.charCodeAt(2)+r.idx)%5)-((b.uci.charCodeAt(0)*7+b.uci.charCodeAt(2)+r.idx)%5));
       return opts;
@@ -1248,12 +1272,45 @@ function wireDrill(r:any,p:Pattern){
   });
 }
 
+
+// ---------- Tabs: المباراة | التحليل | طريقتك | التدريب ----------
+function showTab(name:string,trigger=true){
+  currentTab=name;
+  const mains:Record<string,string>={game:'#gameTab',review:'#reviewTab',style:'#styleTab',train:'#trainTab'};
+  for(const [k,sel] of Object.entries(mains))$(sel).style.display=k===name?'':'none';
+  const navs:Record<string,string>={game:'#tabGame',review:'#tabReview',style:'#tabStyle',train:'#tabTrain'};
+  for(const [k,sel] of Object.entries(navs))$(sel).classList.toggle('on',k===name);
+  // The one real board lives in the game tab and moves, whole, into the
+  // review tab — pieces/state are never rebuilt or lost by switching.
+  if(name==='game')$('#gameTab').prepend($('#boardBlock'));
+  if(name==='review')$('#boardSlotReview').appendChild($('#boardBlock'));
+  window.scrollTo({top:0});
+  if(!trigger)return;
+  if(name==='review')enterReviewTab();
+  else if(name==='style'){if(styleKey!==styleStateKey())openStylePage()}
+  else if(name==='train'){renderPlan();renderHistory()}
+  else render();
+}
+function enterReviewTab(){
+  // Stats are ALWAYS here, whatever door Mohamed came through: if analysis
+  // exists, render summary immediately; if not, run it now with progress.
+  if(reviewed.length===game.history().length&&reviewed.length){
+    enterReview();renderReviewSummary();
+    showReviewed(reviewIdx>=-1&&reviewIdx<reviewed.length?reviewIdx:-1);
+    render();
+  }else if(game.history().length&&!reviewing){
+    runReview();
+  }else if(!game.history().length){
+    $('#reviewBox').innerHTML='<p class="muted">العب مباراة الأول يا محمد، وبعدها التحليل والإحصاءات يظهروا هنا.</p>';
+  }
+}
+
 // ---------- Wire ----------
 $('#newBtn').addEventListener('click',newGame);$('#againBtn').addEventListener('click',newGame);
 $('#levelSel').addEventListener('change',e=>{level=+(e.target as HTMLSelectElement).value;render();saveGame()});
 $('#colorSel').addEventListener('change',e=>{playerColor=(e.target as HTMLSelectElement).value as any;newGame()});
 $('#coachBtn').addEventListener('click',()=>{coach=!coach;$('#coachBtn').classList.toggle('on',coach);saveGame();updateCoach()});
-$('#undoBtn').addEventListener('click',()=>{if(thinking||reviewMode)return;game.undo();game.undo();over=false;resultInfo=null;$('#resultBanner').style.display='none';reviewed=[];$('#endCard').style.display='none';
+$('#undoBtn').addEventListener('click',()=>{if(thinking||reviewMode)return;game.undo();game.undo();over=false;resultInfo=null;$('#resultBanner').style.display='none';reviewed=[];styleKey='';
   const h=game.history({verbose:true});lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
   syncBoard(game.fen());render();saveGame();updateCoach()});
 $('#resignBtn').addEventListener('click',()=>endGame('استسلمت — فازت ياسمين'));
@@ -1268,18 +1325,19 @@ $('#rvFirst').addEventListener('click',()=>showReviewed(-1));
 $('#rvPrev').addEventListener('click',()=>showReviewed(reviewIdx-1));
 $('#rvNext').addEventListener('click',()=>showReviewed(reviewIdx+1));
 $('#rvLast').addEventListener('click',()=>showReviewed(reviewed.length-1));
-$('#rvExit').addEventListener('click',()=>{exitReviewUI();syncBoard(game.fen());render()});
-function showGameTab(){$('#gameTab').style.display='';$('#trainTab').style.display='none';$('#tabGame').classList.add('on');$('#tabTrain').classList.remove('on');render();window.scrollTo({top:0,behavior:'smooth'})}
-$('#tabGame').addEventListener('click',showGameTab);
-$('#trainBack').addEventListener('click',showGameTab);
+$('#rvExit').addEventListener('click',()=>{exitReviewUI();syncBoard(game.fen());showTab('game');render()});
+$('#reviewBack').addEventListener('click',()=>{exitReviewUI();syncBoard(game.fen());showTab('game');render()});
+$('#tabGame').addEventListener('click',()=>showTab('game'));
+$('#tabReview').addEventListener('click',()=>showTab('review'));
+$('#tabStyle').addEventListener('click',()=>showTab('style'));
+$('#tabTrain').addEventListener('click',()=>showTab('train'));
+$('#trainBack').addEventListener('click',()=>showTab('game'));
 $('#gifClose').addEventListener('click',()=>{$('#gifCard').style.display='none'});
 $('#styleCard').addEventListener('click',e=>{
-  if((e.target as HTMLElement).closest('[data-close-style]')){
-    $('#styleCard').style.display='none';
-    $('#boardWrap').scrollIntoView({behavior:'smooth',block:'center'});
-  }
+  const t=e.target as HTMLElement;
+  if(t.closest('[data-open-review]'))showTab('review');
+  else if(t.closest('[data-close-style]'))showTab('game');
 });
-$('#tabTrain').addEventListener('click',()=>{$('#gameTab').style.display='none';$('#trainTab').style.display='';$('#tabTrain').classList.add('on');$('#tabGame').classList.remove('on');renderPlan();renderHistory();window.scrollTo({top:0,behavior:'smooth'})});
 
 // Last-resort visible error surface: a silent JS error must never again
 // leave Mohamed staring at a finished progress bar with nothing happening.

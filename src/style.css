@@ -133,3 +133,10 @@ input[type=checkbox]{width:20px;height:20px;accent-color:#81b64c}
 .drillBtn:disabled{opacity:.85;cursor:default}
 .styleCard{margin:10px 6px;padding:10px}
 .styleMove{padding:8px}
+
+/* Four clear tabs: المباراة | التحليل | طريقتك | التدريب */
+.tabs button{flex:1;font-size:13.5px;padding:10px 2px;border-radius:10px}
+.tabs button.on{background:#3a4a2f}
+#reviewCard{margin:10px 6px;padding:10px}
+.drillCard{border:2px solid #e8b64c;background:rgba(232,182,76,.08);border-radius:14px;padding:6px 12px 12px;margin:14px 0}
+.drillCard h4{color:#ffe9a8!important;font-size:19px}
