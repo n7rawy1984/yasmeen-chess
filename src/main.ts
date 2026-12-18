@@ -20,18 +20,31 @@ const winPct=(cp:number)=>50+50*(2/(1+Math.exp(-0.00368208*Math.max(-1500,Math.m
 // ---------- Stockfish worker ----------
 class Engine{
   w:Worker|null=null; ready=false; name='Stockfish 19 Lite'; queue:Promise<any>=Promise.resolve(); cur:((l:Line[])=>void)|null=null; curTag=''; lines=new Map<number,Line>();
-  async init(){
-    const multi = typeof SharedArrayBuffer!=='undefined' && (window as any).crossOriginIsolated;
-    const file = multi? 'stockfish-19-lite.js':'stockfish-19-lite-single.js';
-    this.name = `Stockfish 19 Lite${multi?' (multi-thread)':' (single-thread)'} · 1.8MB`;
-    try{
-      this.w=new Worker(`/engine/${file}`);
-      this.w.onmessage=(e)=>this.onMsg(String(e.data));
-      this.send('uci');
-      await new Promise<void>((res)=>{const t=setInterval(()=>{if(this.ready){clearInterval(t);res()}},100);setTimeout(()=>{clearInterval(t);res()},15000)});
-      this.send('setoption name Hash value 64'); this.send('isready');
-    }catch{ this.w=null; }
-    renderEngine();
+  readyPromise:Promise<void>|null=null; restarts=0;
+  init():Promise<void>{
+    if(this.readyPromise)return this.readyPromise;
+    this.readyPromise=(async()=>{
+      const multi = typeof SharedArrayBuffer!=='undefined' && (window as any).crossOriginIsolated;
+      const file = multi? 'stockfish-19-lite.js':'stockfish-19-lite-single.js';
+      this.name = `Stockfish 19 Lite${multi?' (multi-thread)':' (single-thread)'} · 1.8MB`;
+      try{
+        this.w=new Worker(`/engine/${file}`);
+        this.w.onmessage=(e)=>this.onMsg(String(e.data));
+        this.w.onerror=()=>{this.ready=false;renderEngine()};
+        this.send('uci');
+        await new Promise<void>((res)=>{const t=setInterval(()=>{if(this.ready){clearInterval(t);res()}},100);setTimeout(()=>{clearInterval(t);res()},15000)});
+        if(this.ready){this.send('setoption name Hash value 64'); this.send('isready');}
+      }catch{ this.w=null; this.ready=false; }
+      renderEngine();
+    })();
+    return this.readyPromise;
+  }
+  async restart(){
+    // Worker is wedged (no bestmove after stop): kill it and start fresh so
+    // the queue can never be poisoned by a late bestmove from a dead search.
+    try{this.w?.terminate()}catch{}
+    this.w=null;this.ready=false;this.cur=null;this.curTag='';this.readyPromise=null;
+    if(this.restarts<3){this.restarts++;await this.init()}
   }
   send(s:string){this.w?.postMessage(s)}
   onMsg(s:string){
@@ -51,19 +64,35 @@ class Engine{
   }
   cancelTag(tag:string){ if(this.cur&&this.curTag===tag)this.send('stop'); }
   analyze(fen:string,multipv:number,movetime:number,tag=''):Promise<Line[]>{
-    const run=()=>new Promise<Line[]>((res)=>{
-      if(!this.w){res([]);return}
-      this.lines.clear(); this.curTag=tag;
-      let done=false;
-      this.cur=(l)=>{if(!done){done=true;res(l)}};
-      this.send(`setoption name MultiPV value ${multipv}`);
-      this.send(`position fen ${fen}`);
-      this.send(`go movetime ${movetime}`);
-      setTimeout(()=>{if(!done)this.send('stop')},movetime+4000);
-      // hard deadline: never leave a caller waiting forever
-      setTimeout(()=>{if(!done){done=true;this.cur=null;this.curTag='';
-        res([...this.lines.entries()].sort((a,b)=>a[0]-b[0]).map(([,v])=>v))}},movetime+7000);
-    });
+    const run=async():Promise<Line[]>=>{
+      // Never send a search before UCI init finished: early messages can be
+      // lost by the worker, leaving the caller waiting for its deadline.
+      await Promise.race([this.init(),new Promise(r=>setTimeout(r,16000))]);
+      if(!this.w||!this.ready)return [];
+      return new Promise<Line[]>((res)=>{
+        this.lines.clear(); this.curTag=tag;
+        let done=false;
+        const finish=(l:Line[])=>{if(!done){done=true;this.cur=null;this.curTag='';res(l)}};
+        this.cur=(l)=>finish(l);
+        this.send(`setoption name MultiPV value ${multipv}`);
+        this.send(`position fen ${fen}`);
+        this.send(`go movetime ${movetime}`);
+        setTimeout(()=>{if(!done)this.send('stop')},movetime+4000);
+        // Hard deadline: stop, give the engine a grace period to answer with
+        // bestmove, and only then resolve. If it still hasn't answered the
+        // worker is wedged — restart it instead of starting the next search
+        // on top of a live one (a late bestmove would resolve the WRONG call).
+        setTimeout(async()=>{
+          if(done)return;
+          this.send('stop');
+          await new Promise(r=>setTimeout(r,2500));
+          if(done)return;
+          const partial=[...this.lines.entries()].sort((a,b)=>a[0]-b[0]).map(([,v])=>v);
+          finish(partial);
+          await this.restart();
+        },movetime+7000);
+      });
+    };
     const p=this.queue.then(run,run); this.queue=p.catch(()=>{}); return p;
   }
 }
@@ -110,7 +139,7 @@ document.querySelector('#app')!.innerHTML=`
   <button class="primary" id="styleBtn">🧭 طريقتك يا محمد</button>
   <button id="gifBtn">🎞️ تحميل GIF للمباراة</button>
  </div></div>
- <div class="card" id="gifCard" style="display:none"><h3>🎞️ خيارات الـGIF</h3>
+ <div class="card" id="gifCard" style="display:none"><div class="row" style="justify-content:space-between"><h3 style="margin:0">🎞️ خيارات الـGIF</h3><button id="gifClose">⬅ عودة</button></div>
   <div class="row">
    <select id="gifContent"><option value="board">اللوحة والنقلات بس</option><option value="names">مع الأسماء والنتيجة</option></select>
    <select id="gifSpeed"><option value="900">بطيء</option><option value="500" selected>متوسط</option><option value="250">سريع</option></select>
@@ -122,6 +151,7 @@ document.querySelector('#app')!.innerHTML=`
  <div class="card"><h3>النقلات</h3><div class="moves" id="moveList"></div></div>
 </main>
 <main id="trainTab" style="display:none">
+ <div class="panel"><button class="primary" id="trainBack">⬅ عودة للمباراة</button></div>
  <div class="card"><h3>🏆 طريق البطولات — ساعتين كل يوم</h3><div id="plan"></div><div class="muted" id="streak"></div></div>
  <div class="card"><h3>مراحل المستوى</h3>${[[800,'أساسيات، ما تعلّقش قطع، ماتات بسيطة'],[1000,'تكتيك: شوكة، ربط، هجوم مكشوف'],[1200,'افتتاحيات ثابتة ونهايات رخ'],[1400,'تخطيط وحساب أعمق — جاهز للنادي'],['1400+','بطولات وناس أقوياء وانت ندّ']].map(s=>`<div class="stage"><b>${s[0]}</b><span class="muted">${s[1]}</span></div>`).join('')}</div>
  <div class="card"><h3>جاهزية النادي والبطولة</h3><div id="ready"></div></div>
@@ -298,9 +328,22 @@ function render(){
     const style=r?` style="color:${CLS_META[r.cls].color}" title="${r.cls}"`:'';
     return `${i%2===0?`<b>${i/2+1}.</b>`:''} <span data-i="${i}" class="${reviewMode&&i===reviewIdx?'cur':''}"${style}>${m.san}${r?` ${CLS_META[r.cls].icon}`:''}</span>`;
   }).join(' ');
-  document.querySelectorAll('#moveList span').forEach(el=>el.addEventListener('click',()=>{
+  document.querySelectorAll('#moveList span').forEach(el=>el.addEventListener('click',async()=>{
     const i=+(el as HTMLElement).dataset.i!;
-    if(reviewed.length)showReviewed(i);
+    try{
+      if(reviewed.length===game.history().length&&reviewed.length){
+        if(!reviewMode){enterReview();renderReviewSummary()}
+        showReviewed(i);
+      }else{
+        // No analysis yet: run it (with visible progress) instead of doing
+        // nothing, then jump straight to the tapped move.
+        $('#endCard').style.display='block';
+        if(!over)$('#endTitle').textContent='تحليل المباراة لحد دلوقتي';
+        await runReview();
+        if(reviewed.length)showReviewed(i);
+      }
+      $('#boardWrap').scrollIntoView({behavior:'smooth',block:'center'});
+    }catch(e){console.error('move click failed',e)}
   }));
   const cur=document.querySelector('#moveList span.cur') as HTMLElement|null;
   cur?.scrollIntoView?.({block:'nearest'});
@@ -492,6 +535,11 @@ function invalidateCoach(){coachSeq++;engine.cancelTag('coach');coachLines=[];dr
 async function updateCoach(){
   const card=$('#coachCard');card.style.display=coach?'block':'none';
   if(!coach){invalidateCoach();return}
+  if(reviewing){ // analysis owns the engine right now; retry after it
+    $('#coachList').innerHTML='<span class="muted">بحسب… التحليل شغال، هرجع لك بعده</span>';
+    setTimeout(()=>{if(coach&&!reviewing)updateCoach()},2500);
+    return;
+  }
   if(over){invalidateCoach();$('#coachList').innerHTML='<span class="muted">انتهت المباراة</span>';return}
   if(reviewMode||game.turn()!==playerColor){
     invalidateCoach();
@@ -595,8 +643,14 @@ function isBook(sans:string[],i:number){
 }
 function openingName(sans:string[]){
   const seq=sans.map(s=>s.replace(/[+#]/g,'')).join(' ');
-  let best='';for(const [prefix,name] of OPENINGS)if(seq.startsWith(prefix)&&prefix.length>best.length)best=name;
-  return best?OPENINGS.find(o=>o[0]===best)![1]:'';
+  // Track the longest matching PREFIX (not the name): the old code stored the
+  // name in `best`, then searched OPENINGS for a prefix equal to that name,
+  // got undefined and threw — silently killing Game Review stats and the
+  // «طريقتك يا محمد» page after the progress bar hit 100%.
+  let bestPrefix='',bestName='';
+  for(const [prefix,name] of OPENINGS)
+    if(seq.startsWith(prefix)&&prefix.length>bestPrefix.length){bestPrefix=prefix;bestName=name}
+  return bestName;
 }
 const VAL:Record<string,number>={p:1,n:3,b:3,r:5,q:9,k:0};
 function isSacrifice(fenAfter:string,m:any){
@@ -618,8 +672,16 @@ function commentFor(cls:Cls,san:string,bestSan:string,isBest:boolean){
     case 'Miss':return `${san} misses a winning chance. Best move was ${bestSan}.`;
   }
 }
+let analysisPromise:Promise<boolean>|null=null;
+let analysisProgressCbs:((done:number,total:number)=>void)[]=[];
 async function analyzeGame(onProgress?:(done:number,total:number)=>void):Promise<boolean>{
-  if(reviewing)return false;reviewing=true;
+  // Concurrent clicks (Review + «طريقتك») share ONE analysis instead of the
+  // second click silently failing while the first is still running.
+  if(analysisPromise){if(onProgress)analysisProgressCbs.push(onProgress);return analysisPromise}
+  analysisProgressCbs=onProgress?[onProgress]:[];
+  reviewing=true;
+  analysisPromise=(async()=>{
+  try{
   const hist=game.history({verbose:true});const sans=hist.map(m=>m.san);
   const g=new Chess();reviewed=[];
   for(let i=0;i<hist.length;i++){
@@ -649,21 +711,38 @@ async function analyzeGame(onProgress?:(done:number,total:number)=>void):Promise
     reviewed.push({san:hist[i].san,uci:playedUci,color:hist[i].color,cls,bestSan,bestUci:best?best.move:'',fenAfter,fenBefore,
       evalWhite:evalAfter*whiteSign,mateWhite:after[0]&&after[0].mate!==null?-after[0].mate*whiteSign:null,winLoss,
       comment:commentFor(cls,hist[i].san,bestSan,isBest),evalBefore:bestCp,evalAfterMover:evalAfter,piece:hist[i].piece,captured:hist[i].captured||null});
-    onProgress?.(i+1,hist.length);
+    for(const cb of analysisProgressCbs)try{cb(i+1,hist.length)}catch{}
   }
-  reviewing=false;filterCls=null;
-  return true;
+  filterCls=null;
+  return reviewed.length===hist.length;
+  }catch(e){
+    console.error('analyzeGame failed',e);
+    return false;
+  }finally{
+    // Always release the lock: a stuck `reviewing=true` used to kill every
+    // later Review/«طريقتك» click until a full page refresh.
+    reviewing=false;analysisPromise=null;
+  }
+  })();
+  return analysisPromise;
 }
 async function ensureReviewed(onProgress?:(done:number,total:number)=>void):Promise<boolean>{
   if(reviewed.length===game.history().length&&reviewed.length>0)return true;
   return analyzeGame(onProgress);
 }
 async function runReview(){
-  if(reviewing)return;
+  invalidateCoach(); // free the engine queue for the analysis
   $('#reviewBox').innerHTML='<p class="muted">يحلّل Stockfish كل نقلة…</p>';
-  const ok=await ensureReviewed((d,t)=>{$('#reviewBox').innerHTML=`<p class="muted">يحلّل… ${d}/${t}</p><div class="rvProg"><div style="width:${d/t*100}%"></div></div>`});
-  if(!ok)return;
-  enterReview(); renderReviewSummary(); showReviewed(-1); render();
+  try{
+    const ok=await ensureReviewed((d,t)=>{$('#reviewBox').innerHTML=`<p class="muted">يحلّل… ${d}/${t}</p><div class="rvProg"><div style="width:${d/t*100}%"></div></div>`});
+    if(!ok||!reviewed.length)throw new Error('analysis incomplete');
+    enterReview(); renderReviewSummary(); showReviewed(-1); render();
+    $('#reviewNav').scrollIntoView({behavior:'smooth',block:'center'});
+  }catch(e){
+    console.error('runReview failed',e);
+    $('#reviewBox').innerHTML='<p class="styleText">حصلت مشكلة في التحليل يا محمد، حقك عليّا 🙏</p><button class="primary" id="reviewRetry">حاول التحليل تاني</button>';
+    $('#reviewRetry').addEventListener('click',()=>runReview());
+  }
 }
 function accuracy(color:string){
   const r=reviewed.filter(x=>x.color===color&&x.cls!=='Book');
@@ -897,16 +976,25 @@ function phaseAccuracy(moves:Reviewed[]){
   const per=moves.map(x=>Math.max(0,Math.min(100,103.1668*Math.exp(-0.04354*x.winLoss)-3.1669)));
   return Math.round(per.reduce((a,b)=>a+b,0)/per.length);
 }
+const styleHead=`<div class="row" style="justify-content:space-between"><h3 style="margin:0">🧭 طريقتك يا محمد</h3><button data-close-style>⬅ عودة للمباراة</button></div>`;
 async function openStylePage(){
   const card=$('#styleCard');card.style.display='block';
   card.scrollIntoView({behavior:'smooth',block:'start'});
   const hist=game.history({verbose:true});
   const myMovesCount=hist.filter(m=>m.color===playerColor).length;
-  if(myMovesCount<4){card.innerHTML=`<h3>🧭 طريقتك يا محمد</h3><p class="styleText">لسه بدري يا بطل 🌱 العب كام نقلة كمان (٤ على الأقل) وأنا أقرأ أسلوبك من الماتش نفسه وأقولك عقلك بيفكر إزاي وإيه التغيير الحقيقي اللي يرقّيك.</p>`;return}
-  card.innerHTML=`<h3>🧭 طريقتك يا محمد</h3><p class="muted">بحلّل الماتش بالمحرك وأقرأ أسلوبك…</p><div class="rvProg"><div id="styleProg" style="width:0%"></div></div>`;
-  const ok=await ensureReviewed((d,t)=>{const el=document.getElementById('styleProg');if(el)el.style.width=(d/t*100)+'%'});
-  if(!ok){card.innerHTML=`<h3>🧭 طريقتك يا محمد</h3><p class="styleText">المحرك مشغول دلوقتي، استنى ثواني ودوس الزر تاني.</p>`;return}
-  renderStylePage();
+  if(myMovesCount<4){card.innerHTML=`${styleHead}<p class="styleText">لسه بدري يا بطل 🌱 العب كام نقلة كمان (٤ على الأقل) وأنا أقرأ أسلوبك من الماتش نفسه وأقولك عقلك بيفكر إزاي وإيه التغيير الحقيقي اللي يرقّيك.</p>`;return}
+  invalidateCoach(); // free the engine queue for the analysis
+  card.innerHTML=`${styleHead}<p class="muted">بحلّل الماتش بالمحرك وأقرأ أسلوبك…</p><div class="rvProg"><div id="styleProg" style="width:0%"></div></div>`;
+  try{
+    const ok=await ensureReviewed((d,t)=>{const el=document.getElementById('styleProg');if(el)el.style.width=(d/t*100)+'%'});
+    if(!ok||!reviewed.length)throw new Error('analysis incomplete');
+    renderStylePage();
+    card.scrollIntoView({behavior:'smooth',block:'start'});
+  }catch(e){
+    console.error('openStylePage failed',e);
+    card.innerHTML=`${styleHead}<p class="styleText">حصلت مشكلة وأنا بحلّل أسلوبك يا محمد، حقك عليّا 🙏</p><button class="primary" id="styleRetry">حاول تاني</button>`;
+    $('#styleRetry').addEventListener('click',()=>openStylePage());
+  }
 }
 function renderStylePage(){
   const card=$('#styleCard');
@@ -957,7 +1045,7 @@ function renderStylePage(){
     if(r.idx<16)return'تطوير سليم: قطعة جديدة دخلت اللعب وسيطرت على الوسط، زي ما الكتب بتقول.';
     return'نقلة هادية وصح: حسّنت موقعك من غير مخاطرة، والمحرك موافق عليها تمامًا.';
   };
-  let h=`<h3>🧭 طريقتك يا محمد</h3>
+  let h=`${styleHead}
   <p class="styleText">${over?'':'ده تحليل الماتش لحد دلوقتي، وكمل لعب وارجع اقرأ تاني. '}${traits.join('، ')}. دقتك <b>${acc}%</b>${opening?` في افتتاح <b dir="ltr">${opening}</b>`:''}، لعبت <b>${great}</b> نقلة من الأفضل، وغلطاتك الكبيرة <b>${blunders}</b> والمتوسطة <b>${mistakes}</b> والصغيرة <b>${inacc}</b>. انت بتتقدم يا محمد، وكل ماتش بيعلّمك حاجة جديدة عن عقلك 🌱</p>
   <div class="stylePhases">
     <div><b>${phases.opening??'—'}%</b><span>الافتتاح</span></div>
@@ -1012,14 +1100,35 @@ $('#styleBtn').addEventListener('click',openStylePage);
 $('#styleBtn2')?.addEventListener('click',openStylePage);
 $('#gifBtn').addEventListener('click',()=>{const c=$('#gifCard');c.style.display=c.style.display==='none'?'block':'none'});
 $('#gifGo').addEventListener('click',makeGif);
-$('#reviewBtn').addEventListener('click',()=>{reviewed.length?(enterReview(),renderReviewSummary(),showReviewed(-1)):runReview()});
+$('#reviewBtn').addEventListener('click',()=>runReview());
 $('#rvFirst').addEventListener('click',()=>showReviewed(-1));
 $('#rvPrev').addEventListener('click',()=>showReviewed(reviewIdx-1));
 $('#rvNext').addEventListener('click',()=>showReviewed(reviewIdx+1));
 $('#rvLast').addEventListener('click',()=>showReviewed(reviewed.length-1));
 $('#rvExit').addEventListener('click',()=>{exitReviewUI();syncBoard(game.fen());render()});
-$('#tabGame').addEventListener('click',()=>{$('#gameTab').style.display='';$('#trainTab').style.display='none';$('#tabGame').classList.add('on');$('#tabTrain').classList.remove('on');render()});
-$('#tabTrain').addEventListener('click',()=>{$('#gameTab').style.display='none';$('#trainTab').style.display='';$('#tabTrain').classList.add('on');$('#tabGame').classList.remove('on');renderPlan();renderHistory()});
+function showGameTab(){$('#gameTab').style.display='';$('#trainTab').style.display='none';$('#tabGame').classList.add('on');$('#tabTrain').classList.remove('on');render();window.scrollTo({top:0,behavior:'smooth'})}
+$('#tabGame').addEventListener('click',showGameTab);
+$('#trainBack').addEventListener('click',showGameTab);
+$('#gifClose').addEventListener('click',()=>{$('#gifCard').style.display='none'});
+$('#styleCard').addEventListener('click',e=>{
+  if((e.target as HTMLElement).closest('[data-close-style]')){
+    $('#styleCard').style.display='none';
+    $('#boardWrap').scrollIntoView({behavior:'smooth',block:'center'});
+  }
+});
+$('#tabTrain').addEventListener('click',()=>{$('#gameTab').style.display='none';$('#trainTab').style.display='';$('#tabTrain').classList.add('on');$('#tabGame').classList.remove('on');renderPlan();renderHistory();window.scrollTo({top:0,behavior:'smooth'})});
+
+// Last-resort visible error surface: a silent JS error must never again
+// leave Mohamed staring at a finished progress bar with nothing happening.
+let toastTimer:any=null;
+function showToast(msg:string){
+  let t=document.getElementById('toast');
+  if(!t){t=document.createElement('div');t.id='toast';document.body.appendChild(t)}
+  t.textContent=msg;t.style.display='block';
+  clearTimeout(toastTimer);toastTimer=setTimeout(()=>{t!.style.display='none'},6000);
+}
+window.addEventListener('error',e=>{console.error('window error',e.message);showToast('حصل خطأ صغير يا محمد 🙏 جرّب تدوس الزر تاني، ولو اتكرر اعمل ريفريش')});
+window.addEventListener('unhandledrejection',e=>{console.error('unhandled rejection',e.reason);showToast('حصل خطأ صغير يا محمد 🙏 جرّب تدوس الزر تاني، ولو اتكرر اعمل ريفريش')});
 
 renderPlan();renderHistory();if(!loadGame())newGame();
 engine.init().then(()=>{render();maybeYasmin();updateCoach()});
