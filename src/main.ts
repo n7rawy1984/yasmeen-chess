@@ -1,12 +1,14 @@
 import { Chess } from 'chess.js';
-// @ts-ignore - gifenc ships no types
-import { GIFEncoder, quantize, applyPalette } from 'gifenc';
+import {
+  winPct, accuracyFromLosses, classifyMove, shouldResignYasmin, evalForYasmin,
+  clockShouldRun, tickClock, addIncrement, fmtClock as fmtClockPure, canMateWith,
+  validateSavedGame, SAVE_VERSION,
+  type Cls, type EngineLine as Line,
+} from './logic';
 import './style.css';
 
 const GLYPH: Record<string,string> = {k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
 const FILES='abcdefgh';
-type Line={move:string;cp:number;mate:number|null;pv:string[];depth:number};
-type Cls='Brilliant'|'Great'|'Best'|'Excellent'|'Good'|'Book'|'Inaccuracy'|'Mistake'|'Blunder'|'Miss';
 const CLS_META:Record<Cls,{icon:string;color:string}> = {
   Brilliant:{icon:'!!',color:'#1baca6'}, Great:{icon:'!',color:'#5c8bb0'},
   Best:{icon:'★',color:'#81b64c'}, Excellent:{icon:'✓',color:'#81b64c'},
@@ -15,7 +17,6 @@ const CLS_META:Record<Cls,{icon:string;color:string}> = {
   Blunder:{icon:'??',color:'#ca3431'}, Miss:{icon:'✗',color:'#e58bb1'},
 };
 const CLASSES=Object.keys(CLS_META) as Cls[];
-const winPct=(cp:number)=>50+50*(2/(1+Math.exp(-0.00368208*Math.max(-1500,Math.min(1500,cp))))-1);
 
 // ---------- Stockfish worker ----------
 class Engine{
@@ -180,7 +181,7 @@ document.querySelector('#app')!.innerHTML=`
   <div class="seg" id="levelSeg">${[400,600,800,1000,1200,1400].map(l=>`<button data-level="${l}">${l}</button>`).join('')}</div>
   <div class="setupLbl">التوقيت <span class="muted">(دقائق + ثوانٍ تُضاف بعد كل نقلة)</span></div>
   <div class="tcGrid" id="tcGrid">${TIME_CONTROLS.map(t=>`<button data-tc="${t.id}" title="${t.ar}"><b dir="ltr">${t.label}</b><span>${t.ar}</span></button>`).join('')}</div>
-  <div class="setupLbl">وضع التعلم <span class="muted">(أفضل ٣ نقلات، والساعة تقف أثناءه)</span></div>
+  <div class="setupLbl">وضع التعلم <span class="muted">(أفضل ٣ نقلات — والساعة تجري دائمًا حتى أثناءه)</span></div>
   <div class="seg" id="coachSeg"><button data-coach="0">إيقاف</button><button data-coach="1">🎓 تشغيل</button></div>
   <button class="primary startBtn" id="startBtn">▶ ابدأ اللعب</button>
  </div>
@@ -227,6 +228,7 @@ document.querySelector('#app')!.innerHTML=`
  <div class="card"><h3>مراحل المستوى</h3>${[[800,'أساسيات، ما تعلّقش قطع، ماتات بسيطة'],[1000,'تكتيك: شوكة، ربط، هجوم مكشوف'],[1200,'افتتاحيات ثابتة ونهايات رخ'],[1400,'تخطيط وحساب أعمق — جاهز للنادي'],['1400+','بطولات وناس أقوياء وانت ندّ']].map(s=>`<div class="stage"><b>${s[0]}</b><span class="muted">${s[1]}</span></div>`).join('')}</div>
  <div class="card"><h3>جاهزية النادي والبطولة</h3><div id="ready"></div></div>
  <div class="card"><h3>مبارياتي المحفوظة</h3><div id="history" class="muted"></div></div>
+ <div class="card"><h3>تشخيص</h3><p class="muted">لو حصل خطأ، انسخ سجل الأخطاء المحلي وابعه لياسمين في المحادثة.</p><button id="copyErrorsBtn">📋 نسخ سجل الأخطاء</button></div>
 </main>
 <nav class="tabs"><button id="tabGame" class="on">♟️ المباراة</button><button id="tabReview">📊 التحليل</button><button id="tabStyle">🧭 طريقتك</button><button id="tabTrain">🎓 التدريب</button></nav>`;
 
@@ -323,6 +325,7 @@ function syncBoard(fen:string,animUci?:string){
     }
     used.add(p);
   }
+  // oxlint-disable-next-line unicorn/no-useless-spread -- removePiece mutates the map
   for(const p of [...pieces.values()])if(!used.has(p))removePiece(p,false);
   settleInstant=false;
   updateHighlights(g);
@@ -379,13 +382,10 @@ function drawArrows(){
 
 // ---------- UI render (no board rebuild) ----------
 function renderEngine(){const e=$('#engineName');if(e)e.textContent=engine.name+(engine.ready?' · جاهز':' · يحمّل…')}
-function fmtClock(s:number){
-  if(tc.base===0)return '∞';
-  s=Math.max(0,s);
-  if(s<20){const m=Math.floor(s/60),sec=s-m*60;return `${m}:${sec<10?'0':''}${sec.toFixed(1)}`}
-  s=Math.ceil(s);return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;
-}
-function clockRunning(){return started&&!over&&tc.base>0&&!coach&&!reviewMode&&currentTab==='game'}
+function fmtClock(s:number){return fmtClockPure(s,tc.base)}
+// Mohamed's decision: the clock ALWAYS runs in a live timed game — learning
+// mode, any tab, engine thinking. Only setup / game-over / no-time stop it.
+function clockRunning(){return clockShouldRun({started,over,base:tc.base})}
 function sanOf(fen:string,uci:string){try{const g=new Chess(fen);const m=g.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]||'q'});return m?m.san:uci}catch{return uci}}
 function pvSan(fen:string,pv:string[]){const g=new Chess(fen);const out:string[]=[];for(const u of pv.slice(0,8)){try{const m=g.move({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]||'q'});if(!m)break;out.push(m.san)}catch{break}}return out.join(' ')}
 function renderClocks(){
@@ -395,8 +395,7 @@ function renderClocks(){
   $('#clockTop').className='clock'+(started&&game.turn()===topColor&&!over?' on':'')+low(topColor);
   $('#clockBot').className='clock'+(started&&game.turn()===playerColor&&!over?' on':'')+low(playerColor);
   const note=$('#clockNote');
-  if(started&&!over&&tc.base>0&&coach){note.style.display='block';note.textContent='🎓 وضع التعلم — الساعة متوقفة'}
-  else if(started&&!over&&tc.base>0&&currentTab!=='game'){note.style.display='block';note.textContent='⏸️ الساعة متوقفة وأنت خارج تبويب المباراة'}
+  if(started&&!over&&tc.base>0&&coach){note.style.display='block';note.textContent='🎓 وضع التعلم — والساعة تجري'}
   else note.style.display='none';
 }
 function render(){
@@ -444,12 +443,11 @@ function loadSettings(){
 function saveGame(){
   if(!started)return; // the setup preview must never overwrite a saved game
   try{localStorage.setItem('yc-game',JSON.stringify({
-    pgn:game.pgn(),fen:game.fen(),playerColor,colorChoice,level,tcId:tc.id,clocks,coach,over,resultText,resultInfo,
+    v:SAVE_VERSION,pgn:game.pgn(),fen:game.fen(),playerColor,colorChoice,level,tcId:tc.id,clocks,coach,over,resultText,resultInfo,
     winnerColor,orientation,savedAt:new Date().toISOString()}))}catch{}
 }
 function readSave():any{
-  try{const s=JSON.parse(localStorage.getItem('yc-game')||'null');
-    return s&&(typeof s.pgn==='string'||typeof s.fen==='string')?s:null}catch{return null}
+  try{return validateSavedGame(JSON.parse(localStorage.getItem('yc-game')||'null'))}catch{return null}
 }
 function resumeSaved(){
   const s=pendingSave||readSave(); if(!s)return;
@@ -535,18 +533,9 @@ function startGame(rematch=false){
 
 // ---------- Clock ----------
 function canMate(color:string):boolean{
-  // Could `color` deliver checkmate by any legal sequence? (flag-fall rule)
-  const mine:any[]=[], theirs:any[]=[];
-  for(const row of game.board())for(const pc of row)if(pc)(pc.color===color?mine:theirs).push(pc);
-  if(mine.some(p=>['p','r','q'].includes(p.type)))return true;
-  const minors=mine.filter(p=>p.type==='b'||p.type==='n');
-  if(minors.length>=2)return true; // e.g. K+B+N or K+N+N: mate position exists
-  if(minors.length===1){
-    // A lone minor can only mate if the defender has a piece that can block
-    // an escape square; against a bare king it can never mate.
-    return theirs.some(p=>p.type!=='k');
-  }
-  return false;
+  const mine:string[]=[], theirs:string[]=[];
+  for(const row of game.board())for(const pc of row)if(pc)(pc.color===color?mine:theirs).push(pc.type);
+  return canMateWith(mine,theirs);
 }
 function flagFall(color:'w'|'b'){
   clocks[color]=0;
@@ -560,9 +549,9 @@ function startClock(){
     const now=Date.now(), dt=(now-lastTickAt)/1000; lastTickAt=now;
     if(!clockRunning())return;
     const turn=game.turn() as 'w'|'b';
-    clocks[turn]-=dt;
+    const flagged=tickClock(clocks,turn,dt);
     if(clocks[turn]<=10&&!lowTimeWarned[turn]){lowTimeWarned[turn]=true;sound('check')}
-    if(clocks[turn]<=0){flagFall(turn);render();return}
+    if(flagged){flagFall(flagged);render();return}
     renderClocks();
     if(now-lastSaveAt>1000){lastSaveAt=now;saveGame()}
   },100);
@@ -582,6 +571,7 @@ function endGame(text:string,reason:string,winner:'w'|'b'|null){
       sub:`${winner==='w'?'White':'Black'} Won · ${reason}`};
   $('#drawOffer').style.display='none';
   showResultBanner();
+  if(currentTab!=='game')showToast(`انتهت المباراة: ${text}`);
   const hist=store.get('yc-history',[]);
   hist.unshift({date:new Date().toISOString(),result:text,moves:game.history().join(' '),level,tc:tc.label});
   store.set('yc-history',hist.slice(0,50)); renderHistory(); render(); saveGame();
@@ -597,7 +587,7 @@ function checkEnd(){
 }
 function applyMove(m:any){
   // Fischer increment: added only after the move is completed.
-  if(tc.base>0&&tc.inc>0)clocks[m.color as 'w'|'b']+=tc.inc;
+  addIncrement(clocks,m.color as 'w'|'b',tc.base,tc.inc);
   lastTickAt=Date.now();
   lastMove={from:m.from,to:m.to};
   syncBoard(game.fen(),m.from+m.to+(m.promotion||''));
@@ -637,21 +627,6 @@ function isEndgame(){
     if(pc.type==='q')queens++;
     if(pc.type!=='p'&&pc.type!=='k')nonPawn+=PIECE_CP[pc.type];}
   return queens===0||pieces<=12||nonPawn<=2600;
-}
-// Stockfish scores are ALWAYS from the side-to-move perspective.
-// Convert once, here, to Yasmin's perspective and use that everywhere
-// (resign check, conversion mode, re-search) so signs can never flip.
-function evalForYasmin(line:Line,sideToMove:string,yasminColor:string):{cp:number;mate:number|null}{
-  const sign=sideToMove===yasminColor?1:-1;
-  return {cp:line.cp*sign,mate:line.mate===null?null:line.mate*sign};
-}
-// Mohamed's rule: Yasmin never resigns merely for being lost. She defends
-// with her best until the forced mate against her is clear within 2 moves,
-// so he sees the mating variation and learns to finish. Mate in 1 is played
-// out (he delivers it himself). Never resign while materially ahead.
-function shouldResignYasmin(mateY:number|null,materialY:number):boolean{
-  if(materialY>=300)return false;
-  return mateY===-2;
 }
 function fallbackMove():string|null{
   // Legal move if the engine ever fails, so the game can never freeze:
@@ -953,6 +928,9 @@ async function analyzeGame(onProgress?:(done:number,total:number)=>void):Promise
   for(const m of hist){g.move(m);fens.push(g.fen())}
   const posLines:(Line[]|null)[]=[];
   for(let i=0;i<fens.length;i++){
+    // The clock runs during analysis now: never starve Yasmin's live move
+    // behind a long analysis queue, or she could flag while "thinking".
+    while(thinking&&started&&!over)await new Promise(r=>setTimeout(r,200));
     const pos=new Chess(fens[i]);
     if(pos.isCheckmate()||pos.isStalemate()||pos.isDraw()){posLines.push(null)}
     else posLines.push(await engine.analyze(fens[i],2,ANALYSIS_MS));
@@ -984,21 +962,15 @@ async function analyzeGame(onProgress?:(done:number,total:number)=>void):Promise
     const isBest=!!best&&best.move===playedUci;
     const bestSan=best?sanOf(fenBefore,best.move):hist[i].san;
     const secondGap=lines[1]?winPct(bestCp)-winPct(lines[1].cp):null;
-    let cls:Cls;
-    if(i<14&&isBook(sans,i))cls='Book';
-    else if(isBest&&isSacrifice(fenAfter,hist[i])&&evalAfter>-80&&winPct(bestCp)<97&&(secondGap===null||secondGap>=5))cls='Brilliant';
-    else if(isBest&&secondGap!==null&&secondGap>10&&winPct(bestCp)<97)cls='Great';
-    else if(isBest||winLoss<=0.1)cls='Best';
-    else if(winLoss<=2)cls='Excellent';
-    else if(winLoss<=5)cls='Good';
     // Miss = a forced mate / clearly winning chance was available and the
     // played move let it slip to roughly equal (not to losing — that is a
     // Blunder). The old cap (winLoss<=25) mislabeled missed mates as Blunders.
-    else if(((bestMate!==null&&bestMate>0&&!(mateAfterMover!==null&&mateAfterMover>=0)&&winPct(evalAfter)<90)
-      ||(winPct(bestCp)>=90&&winPct(evalAfter)>=35&&winPct(evalAfter)<65)))cls='Miss';
-    else if(winLoss<=10)cls='Inaccuracy';
-    else if(winLoss<=20)cls='Mistake';
-    else cls='Blunder';
+    const cls=classifyMove({winLoss,isBest,
+      book:i<14&&isBook(sans,i),
+      brilliant:isBest&&isSacrifice(fenAfter,hist[i])&&evalAfter>-80&&winPct(bestCp)<97&&(secondGap===null||secondGap>=5),
+      great:isBest&&secondGap!==null&&secondGap>10&&winPct(bestCp)<97,
+      miss:(bestMate!==null&&bestMate>0&&!(mateAfterMover!==null&&mateAfterMover>=0)&&winPct(evalAfter)<90)
+        ||(winPct(bestCp)>=90&&winPct(evalAfter)>=35&&winPct(evalAfter)<65)});
     const whiteSign=hist[i].color==='w'?1:-1;
     const replyPv=(posLines[i+1]||[])[0]?.pv||[];
     reviewed.push({san:hist[i].san,uci:playedUci,color:hist[i].color,cls,bestSan,bestUci:best?best.move:'',fenAfter,fenBefore,
@@ -1040,10 +1012,7 @@ function accuracy(color:string){
   // Lichess per-move accuracy from win% loss, simple mean over ALL of the
   // player's moves (Book moves included: they carry a real winLoss, and
   // excluding them inflated the number). -1 = no moves to judge.
-  const r=reviewed.filter(x=>x.color===color);
-  if(!r.length)return -1;
-  const per=r.map(x=>Math.max(0,Math.min(100,103.1668*Math.exp(-0.04354*x.winLoss)-3.1669)));
-  return Math.round(per.reduce((a,b)=>a+b,0)/per.length*10)/10;
+  return accuracyFromLosses(reviewed.filter(x=>x.color===color).map(x=>x.winLoss));
 }
 function enterReview(){
   reviewMode=true;
@@ -1185,6 +1154,7 @@ async function makeGif(){
     const ctx=canvas.getContext('2d')!;
     const imgs=new Map<string,HTMLImageElement>();
     for(const c of ['w','b'])for(const t of ['k','q','r','b','n','p'])imgs.set(c+t,await pieceImg(c,t));
+    const {GIFEncoder,quantize,applyPalette}=await import('gifenc');
     const gif=GIFEncoder();
     const g=new Chess();
     const total=hist.length+1;
@@ -1661,7 +1631,7 @@ $('#flipBtn').addEventListener('click',()=>{
   buildSquares(); syncBoard(reviewMode&&reviewIdx>=0?reviewed[reviewIdx].fenAfter:game.fen());
   render();
 });
-$('#fsBtn').addEventListener('click',()=>{const el=document.documentElement;document.fullscreenElement?document.exitFullscreen():el.requestFullscreen?.()});
+$('#fsBtn').addEventListener('click',()=>{const el=document.documentElement;if(document.fullscreenElement)document.exitFullscreen();else el.requestFullscreen?.()});
 $('#shareBtn').addEventListener('click',()=>shareGame());
 $('#shareClose').addEventListener('click',()=>{$('#shareCard').style.display='none'});
 $('#shareAppsBtn').addEventListener('click',async()=>{
@@ -1684,6 +1654,10 @@ $('#tabReview').addEventListener('click',()=>showTab('review'));
 $('#tabStyle').addEventListener('click',()=>showTab('style'));
 $('#tabTrain').addEventListener('click',()=>showTab('train'));
 $('#trainBack').addEventListener('click',()=>showTab('game'));
+$('#copyErrorsBtn').addEventListener('click',async()=>{
+  const log=localStorage.getItem('yc-errors')||'[]';
+  showToast(await copyText(log)?'اتنسخ سجل الأخطاء ✅ الصقه في محادثة ياسمين':'النسخ ما نفعش هنا 🙏');
+});
 $('#gifClose').addEventListener('click',()=>{$('#gifCard').style.display='none'});
 $('#styleCard').addEventListener('click',e=>{
   const t=e.target as HTMLElement;
@@ -1700,8 +1674,13 @@ function showToast(msg:string){
   t.textContent=msg;t.style.display='block';
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>{t!.style.display='none'},6000);
 }
-window.addEventListener('error',e=>{console.error('window error',e.message);showToast('حصل خطأ صغير يا محمد 🙏 جرّب تدوس الزر تاني، ولو اتكرر اعمل ريفريش')});
-window.addEventListener('unhandledrejection',e=>{console.error('unhandled rejection',e.reason);showToast('حصل خطأ صغير يا محمد 🙏 جرّب تدوس الزر تاني، ولو اتكرر اعمل ريفريش')});
+function logError(kind:string,msg:string){
+  try{const log=JSON.parse(localStorage.getItem('yc-errors')||'[]');
+    log.unshift({at:new Date().toISOString(),kind,msg:String(msg).slice(0,300)});
+    localStorage.setItem('yc-errors',JSON.stringify(log.slice(0,20)))}catch{}
+}
+window.addEventListener('error',e=>{console.error('window error',e.message);logError('error',e.message);showToast('حصل خطأ صغير يا محمد 🙏 جرّب تدوس الزر تاني، ولو اتكرر اعمل ريفريش')});
+window.addEventListener('unhandledrejection',e=>{console.error('unhandled rejection',e.reason);logError('rejection',String(e.reason));showToast('حصل خطأ صغير يا محمد 🙏 جرّب تدوس الزر تاني، ولو اتكرر اعمل ريفريش')});
 
 loadSettings();
 pendingSave=readSave();

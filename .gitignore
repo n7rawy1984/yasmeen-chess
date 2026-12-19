@@ -2,3 +2,5 @@ node_modules
 dist
 .vercel
 public/engine/
+test-results/
+playwright-report/

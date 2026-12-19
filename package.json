@@ -1,11 +1,18 @@
 {
   "name": "yasmin-chess",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "شطرنج ياسمين — Stockfish 19 Lite",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "vite",
     "build": "vite build && mkdir -p dist/engine && cp node_modules/stockfish/bin/stockfish-19-lite.js node_modules/stockfish/bin/stockfish-19-lite.wasm node_modules/stockfish/bin/stockfish-19-lite-single.js node_modules/stockfish/bin/stockfish-19-lite-single.wasm dist/engine/",
-    "dev": "vite"
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint src tests vite.config.ts vitest.config.ts playwright.config.ts",
+    "format": "prettier --write \"src/logic.ts\" \"src/gifenc.d.ts\" \"tests/**/*.ts\" \"*.config.ts\" \"README.md\" \".github/workflows/*.yml\"",
+    "format:check": "prettier --check \"src/logic.ts\" \"src/gifenc.d.ts\" \"tests/**/*.ts\" \"*.config.ts\" \"README.md\" \".github/workflows/*.yml\"",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build"
   },
   "keywords": [],
   "author": "",
@@ -16,8 +23,14 @@
     "stockfish": "19.0.2"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^26.6.12",
+    "oxlint": "^1.98.0",
+    "prettier": "^3.10.3",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4"
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   },
-  "private": true
+  "private": true,
+  "type": "module"
 }
