@@ -140,3 +140,25 @@ input[type=checkbox]{width:20px;height:20px;accent-color:#81b64c}
 #reviewCard{margin:10px 6px;padding:10px}
 .drillCard{border:2px solid #e8b64c;background:rgba(232,182,76,.08);border-radius:14px;padding:6px 12px 12px;margin:14px 0}
 .drillCard h4{color:#ffe9a8!important;font-size:19px}
+
+/* Setup screen: choose, then ▶ ابدأ اللعب — no auto-start */
+.setupCard{background:linear-gradient(160deg,#2c3a22,#262421 60%);border:1px solid #4a5d3a}
+.setupLbl{font-weight:800;margin:14px 0 7px;font-size:15px}
+.seg{display:flex;gap:7px;flex-wrap:wrap}
+.seg button{flex:1;min-height:46px;font-weight:700}
+.seg button.on{background:#81b64c;color:#fff;box-shadow:inset 0 0 0 2px #b6e388}
+.tcGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
+.tcGrid button{min-height:52px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:7px 4px}
+.tcGrid button b{font-size:17px}
+.tcGrid button span{font-size:11px;color:#bdb8b2;line-height:1.3}
+.tcGrid button.on{background:#81b64c;color:#fff;box-shadow:inset 0 0 0 2px #b6e388}
+.tcGrid button.on span{color:#eaffdd}
+.startBtn{width:100%;min-height:60px;font-size:22px;margin-top:18px;border-radius:12px}
+.resumeBtn{width:100%;min-height:54px;font-size:16px;background:#e8b64c;color:#222}
+#clockNote{margin:8px 14px 0;padding:9px 12px;border-radius:10px;background:#3a4a2f;color:#d8f3c2;font-weight:700;text-align:center;font-size:14px}
+#drawOffer{margin:8px 14px 0;padding:10px 12px;border-radius:10px;background:#262421;border:1px solid #e8b64c;gap:8px;align-items:center;flex-wrap:wrap;font-weight:700}
+.resultActions{justify-content:center;margin-top:12px}
+.clock{min-width:118px}
+.clock.low{animation:lowPulse 1s ease-in-out infinite}
+@keyframes lowPulse{50%{background:#d32f2f}}
+.promoCancel{font-size:22px;font-weight:900;color:#333;min-width:56px}

@@ -30,7 +30,7 @@ class Engine{
       try{
         this.w=new Worker(`/engine/${file}`);
         this.w.onmessage=(e)=>this.onMsg(String(e.data));
-        this.w.onerror=()=>{this.ready=false;renderEngine()};
+        this.w.onerror=()=>{this.ready=false;renderEngine();this.restart()};
         this.send('uci');
         await new Promise<void>((res)=>{const t=setInterval(()=>{if(this.ready){clearInterval(t);res()}},100);setTimeout(()=>{clearInterval(t);res()},15000)});
         if(this.ready){this.send('setoption name Hash value 64'); this.send('isready');}
@@ -49,7 +49,7 @@ class Engine{
   send(s:string){this.w?.postMessage(s)}
   onMsg(s:string){
     if(s.startsWith('id name')){this.name=s.slice(8).trim()+` · Lite 1.8MB`;renderEngine()}
-    if(s==='uciok')this.ready=true;
+    if(s==='uciok'){this.ready=true;this.restarts=0}
     if(s.startsWith('info ')&&s.includes(' pv ')){
       const mp=+(s.match(/multipv (\d+)/)?.[1]||1);
       const depth=+(s.match(/depth (\d+)/)?.[1]||0);
@@ -102,10 +102,36 @@ const engine=new Engine();
 let game=new Chess();
 let playerColor:'w'|'b'='w', level=800, coach=false;
 let selected:string|null=null, lastMove:{from:string,to:string}|null=null, thinking=false, over=false, resultText='';
-let clocks={w:600,b:600}, clockTimer:any=null;
+// Time controls: base seconds + increment seconds per move. base=0 = no clock.
+type TC={id:string;label:string;ar:string;base:number;inc:number};
+const TIME_CONTROLS:TC[]=[
+ {id:'none',label:'∞',ar:'بدون وقت — للتعلم',base:0,inc:0},
+ {id:'1+0',label:'1+0',ar:'دقيقة',base:60,inc:0},
+ {id:'1+1',label:'1+1',ar:'دقيقة + ثانية لكل نقلة',base:60,inc:1},
+ {id:'2+1',label:'2+1',ar:'دقيقتان + ثانية',base:120,inc:1},
+ {id:'3+0',label:'3+0',ar:'٣ دقائق',base:180,inc:0},
+ {id:'3+2',label:'3+2',ar:'٣ دقائق + ثانيتان',base:180,inc:2},
+ {id:'5+0',label:'5+0',ar:'٥ دقائق',base:300,inc:0},
+ {id:'5+3',label:'5+3',ar:'٥ دقائق + ٣ ثوانٍ',base:300,inc:3},
+ {id:'10+0',label:'10+0',ar:'١٠ دقائق',base:600,inc:0},
+ {id:'10+5',label:'10+5',ar:'١٠ دقائق + ٥ ثوانٍ',base:600,inc:5},
+ {id:'15+10',label:'15+10',ar:'١٥ دقيقة + ١٠ ثوانٍ',base:900,inc:10},
+ {id:'30+0',label:'30+0',ar:'٣٠ دقيقة',base:1800,inc:0},
+ {id:'30+20',label:'30+20',ar:'٣٠ دقيقة + ٢٠ ثانية',base:1800,inc:20},
+];
+const tcById=(id:string)=>TIME_CONTROLS.find(t=>t.id===id)||TIME_CONTROLS[9]; // default 10+5
+let tc:TC=tcById('10+5');
+let colorChoice:'w'|'b'|'random'='w';
+let started=false; // false = setup screen, no clock, no moves accepted
+let orientation:'w'|'b'='w'; // board flip, independent of the color Mohamed plays
+let winnerColor:'w'|'b'|null=null;
+let gameSeq=0; // invalidates in-flight engine work when the game is replaced
+let pendingSave:any=null; // saved game offered for resume on the setup screen
+let lowTimeWarned={w:false,b:false};
+let drawOfferKey='';
+let clocks={w:600,b:600}, clockTimer:any=null, lastTickAt=0, lastSaveAt=0;
 let resultInfo:{title:string;sub:string}|null=null;
 let coachLines:Line[]=[];
-let losingStreak=0; // consecutive Yasmin turns evaluated as hopelessly lost
 type Reviewed={san:string;uci:string;color:string;cls:Cls;bestSan:string;bestUci:string;fenAfter:string;fenBefore:string;evalWhite:number;mateWhite:number|null;winLoss:number;comment:string;evalBefore:number;evalAfterMover:number;piece:string;captured:string|null;bestMate:number|null;mateAfterMover:number|null;depth:number;bestPv:string[];secondCp:number|null;secondUci:string;replyPv:string[]};
 let analysisDepth=0; const ANALYSIS_MS=700;
 let reviewed:Reviewed[]=[], reviewing=false, filterCls:Cls|null=null;
@@ -131,13 +157,39 @@ document.querySelector('#app')!.innerHTML=`
  </div>
  <div id="coachComment" style="display:none"></div>
  <div class="bar"><div class="avatar me"><img alt="محمد" src="/mohamed.svg"></div><div class="who"><div class="nm">محمد</div><div class="sub" id="captured"></div></div><div class="clock on" id="clockBot">10:00</div></div>
- <div id="resultBanner" style="display:none"><div id="resultTitle" dir="ltr"></div><div id="resultSub" dir="ltr"></div></div>
+ <div id="clockNote" style="display:none"></div>
+ <div id="drawOffer" style="display:none"><span>ياسمين تعرض التعادل 🤝</span><button class="primary" id="drawAccept">قبول التعادل</button><button id="drawDecline">رفض وأكمل</button></div>
+ <div id="resultBanner" style="display:none"><div id="resultTitle" dir="ltr"></div><div id="resultSub" dir="ltr"></div>
+  <div class="row resultActions">
+   <button class="primary" id="resultRematch">🔁 إعادة بنفس الإعدادات</button>
+   <button id="resultNew">⚙️ مباراة جديدة</button>
+   <button id="resultReview">📊 التحليل</button>
+   <button id="resultStyle">🧭 طريقتك</button>
+   <button id="resultShare">📤 مشاركة</button>
+   <button id="resultGif">🎞️ GIF</button>
+  </div></div>
  </div>
- <div class="panel"><div class="row">
-  <button class="primary" id="newBtn">مباراة جديدة</button>
-  <select id="levelSel">${[400,600,800,1000,1200,1400].map(l=>`<option ${l===800?'selected':''} value="${l}">مستوى ${l}</option>`).join('')}</select>
-  <select id="colorSel"><option value="w">ألعب بالأبيض</option><option value="b">ألعب بالأسود</option></select>
-  <button id="coachBtn">وضع التعلم</button><button id="undoBtn">تراجع</button><button id="resignBtn">استسلام</button><button id="fsBtn">⛶ ملء الشاشة</button>
+ <div class="card setupCard" id="setupCard">
+  <h3>⚙️ إعداد المباراة</h3>
+  <button class="primary resumeBtn" id="resumeBtn" style="display:none"></button>
+  <div class="setupLbl">لونك</div>
+  <div class="seg" id="colorSeg">
+   <button data-color="w">♔ أبيض</button><button data-color="random">🎲 عشوائي</button><button data-color="b">♚ أسود</button>
+  </div>
+  <div class="setupLbl">مستوى ياسمين</div>
+  <div class="seg" id="levelSeg">${[400,600,800,1000,1200,1400].map(l=>`<button data-level="${l}">${l}</button>`).join('')}</div>
+  <div class="setupLbl">التوقيت <span class="muted">(دقائق + ثوانٍ تُضاف بعد كل نقلة)</span></div>
+  <div class="tcGrid" id="tcGrid">${TIME_CONTROLS.map(t=>`<button data-tc="${t.id}" title="${t.ar}"><b dir="ltr">${t.label}</b><span>${t.ar}</span></button>`).join('')}</div>
+  <div class="setupLbl">وضع التعلم <span class="muted">(أفضل ٣ نقلات، والساعة تقف أثناءه)</span></div>
+  <div class="seg" id="coachSeg"><button data-coach="0">إيقاف</button><button data-coach="1">🎓 تشغيل</button></div>
+  <button class="primary startBtn" id="startBtn">▶ ابدأ اللعب</button>
+ </div>
+ <div class="panel" id="gamePanel" style="display:none"><div class="row">
+  <button class="primary" id="newBtn">⚙️ مباراة جديدة</button>
+  <button id="rematchBtn">🔁 إعادة</button>
+  <button id="coachBtn">🎓 وضع التعلم</button><button id="undoBtn">تراجع</button>
+  <button id="drawBtn">🤝 عرض تعادل</button><button id="resignBtn">🏳️ استسلام</button>
+  <button id="flipBtn">⇅ قلب اللوحة</button><button id="fsBtn">⛶ ملء الشاشة</button>
  </div><div class="row" style="margin-top:8px">
   <button id="shareBtn">📤 شارك المباراة مع ياسمين</button>
   <button class="primary" id="styleBtn">🧭 طريقتك يا محمد</button>
@@ -198,11 +250,11 @@ const boardEl=$('#board'), wrap=$('#boardWrap');
 const sqEls=new Map<string,HTMLElement>();
 type PieceEl={el:HTMLElement;sq:string;type:string;color:string};
 const pieces=new Map<number,PieceEl>(); let nextPieceId=1;
-function sqXY(sq:string){let f=FILES.indexOf(sq[0]),r=+sq[1]-1;if(playerColor==='b'){f=7-f;r=7-r}return{x:f,y:7-r}}
+function sqXY(sq:string){let f=FILES.indexOf(sq[0]),r=+sq[1]-1;if(orientation==='b'){f=7-f;r=7-r}return{x:f,y:7-r}}
 function buildSquares(){
   boardEl.querySelectorAll('.sq').forEach(e=>e.remove()); sqEls.clear();
   for(let y=0;y<8;y++)for(let x=0;x<8;x++){
-    const f=playerColor==='w'?x:7-x, r=playerColor==='w'?7-y:y;
+    const f=orientation==='w'?x:7-x, r=orientation==='w'?7-y:y;
     const sq=FILES[f]+(r+1); const d=document.createElement('div');
     d.className=`sq ${(f+r)%2?'l':'d'}`; d.style.left=x*12.5+'%'; d.style.top=y*12.5+'%'; d.dataset.sq=sq;
     const col=(f+r)%2?'#739552':'#eaeed2';
@@ -287,17 +339,15 @@ function updateHighlights(g?:Chess){
     el.classList.toggle('sel',selected===sq);
     el.classList.toggle('last',!!lm&&(lm.from===sq||lm.to===sq));
     el.classList.toggle('chk',checkSq===sq);
-    el.classList.toggle('dot',dotSq.has(sq));
-    el.classList.toggle('ring',ringSq.has(sq));
+    el.classList.toggle('dot',dotSq.has(sq as any));
+    el.classList.toggle('ring',ringSq.has(sq as any));
   }
 }
 function findKing(g:Chess,c:string){for(const row of g.board())for(const p of row)if(p&&p.type==='k'&&p.color===c)return p.square;return null}
 function drawBadges(){
   boardEl.querySelectorAll('.badge').forEach(e=>e.remove());
-  if(!over&&!game.isGameOver())return;
-  let winner:string|null=null;
-  if(game.isCheckmate())winner=game.turn()==='w'?'b':'w';
-  else if(resultText.includes('فزت'))winner=playerColor; else if(resultText.includes('فازت ياسمين'))winner=playerColor==='w'?'b':'w';
+  if(!started||!over)return;
+  const winner=winnerColor;
   for(const c of ['w','b']){const k=findKing(game,c);if(!k)continue;const{x,y}=sqXY(k);const b=document.createElement('div');
     const kind=winner===null?'draw':winner===c?'win':'lose';
     b.className='badge '+kind;
@@ -329,14 +379,25 @@ function drawArrows(){
 
 // ---------- UI render (no board rebuild) ----------
 function renderEngine(){const e=$('#engineName');if(e)e.textContent=engine.name+(engine.ready?' · جاهز':' · يحمّل…')}
-function fmtClock(s:number){s=Math.max(0,Math.ceil(s));return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`}
+function fmtClock(s:number){
+  if(tc.base===0)return '∞';
+  s=Math.max(0,s);
+  if(s<20){const m=Math.floor(s/60),sec=s-m*60;return `${m}:${sec<10?'0':''}${sec.toFixed(1)}`}
+  s=Math.ceil(s);return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;
+}
+function clockRunning(){return started&&!over&&tc.base>0&&!coach&&!reviewMode&&currentTab==='game'}
 function sanOf(fen:string,uci:string){try{const g=new Chess(fen);const m=g.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]||'q'});return m?m.san:uci}catch{return uci}}
 function pvSan(fen:string,pv:string[]){const g=new Chess(fen);const out:string[]=[];for(const u of pv.slice(0,8)){try{const m=g.move({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]||'q'});if(!m)break;out.push(m.san)}catch{break}}return out.join(' ')}
 function renderClocks(){
   const topColor=playerColor==='w'?'b':'w';
   $('#clockTop').textContent=fmtClock(clocks[topColor]);$('#clockBot').textContent=fmtClock(clocks[playerColor]);
-  $('#clockTop').className='clock'+(game.turn()===topColor&&!over?' on':'')+(clocks[topColor]<30?' low':'');
-  $('#clockBot').className='clock'+(game.turn()===playerColor&&!over?' on':'')+(clocks[playerColor]<30?' low':'');
+  const low=(c:string)=>tc.base>0&&clocks[c as 'w'|'b']<20?' low':'';
+  $('#clockTop').className='clock'+(started&&game.turn()===topColor&&!over?' on':'')+low(topColor);
+  $('#clockBot').className='clock'+(started&&game.turn()===playerColor&&!over?' on':'')+low(playerColor);
+  const note=$('#clockNote');
+  if(started&&!over&&tc.base>0&&coach){note.style.display='block';note.textContent='🎓 وضع التعلم — الساعة متوقفة'}
+  else if(started&&!over&&tc.base>0&&currentTab!=='game'){note.style.display='block';note.textContent='⏸️ الساعة متوقفة وأنت خارج تبويب المباراة'}
+  else note.style.display='none';
 }
 function render(){
   $('#lvlLbl').textContent=`(${level})`;
@@ -366,45 +427,145 @@ function render(){
   const cur=document.querySelector('#moveList span.cur') as HTMLElement|null;
   if(cur){const ml=$('#moveList');ml.scrollTop=Math.max(0,cur.offsetTop-ml.clientHeight/2+cur.offsetHeight/2)}
   $('#captured').textContent=hist.filter(m=>m.captured).map(m=>GLYPH[m.captured!]).join(' ');
-  if(!reviewMode)$('#status').textContent=over?resultText:thinking?'ياسمين تفكر…':game.turn()===playerColor?'دورك يا محمد':'دور ياسمين';
+  if(!reviewMode)$('#status').textContent=!started?'اختر إعداداتك واضغط «ابدأ اللعب»':over?resultText:thinking?'ياسمين تفكر…':game.turn()===playerColor?'دورك يا محمد':'دور ياسمين';
+  $('#coachBtn').classList.toggle('on',coach);
   updateHighlights(); drawArrows(); drawBadges();
 }
 
-// ---------- Save / restore (simplest: one key, one JSON) ----------
-function saveGame(){try{localStorage.setItem('yc-game',JSON.stringify({
-  pgn:game.pgn(),playerColor,level,clocks,coach,over,resultText,resultInfo,lastMove,losingStreak}))}catch{}}
-function loadGame():boolean{
+// ---------- Settings + save / restore (simplest: one key, one JSON) ----------
+function saveSettings(){try{localStorage.setItem('yc-settings',JSON.stringify({colorChoice,level,tcId:tc.id,coach}))}catch{}}
+function loadSettings(){
+  try{const s=JSON.parse(localStorage.getItem('yc-settings')||'null');if(!s)return;
+    if(['w','b','random'].includes(s.colorChoice))colorChoice=s.colorChoice;
+    if([400,600,800,1000,1200,1400].includes(s.level))level=s.level;
+    tc=tcById(s.tcId); coach=!!s.coach;
+  }catch{}
+}
+function saveGame(){
+  if(!started)return; // the setup preview must never overwrite a saved game
+  try{localStorage.setItem('yc-game',JSON.stringify({
+    pgn:game.pgn(),fen:game.fen(),playerColor,colorChoice,level,tcId:tc.id,clocks,coach,over,resultText,resultInfo,
+    winnerColor,orientation,savedAt:new Date().toISOString()}))}catch{}
+}
+function readSave():any{
+  try{const s=JSON.parse(localStorage.getItem('yc-game')||'null');
+    return s&&(typeof s.pgn==='string'||typeof s.fen==='string')?s:null}catch{return null}
+}
+function resumeSaved(){
+  const s=pendingSave||readSave(); if(!s)return;
   try{
-    const s=JSON.parse(localStorage.getItem('yc-game')||'null');
-    if(!s||typeof s.pgn!=='string')return false;
-    const g=new Chess(); if(s.pgn)g.loadPgn(s.pgn);
+    const g=new Chess();
+    const pgnMoves=typeof s.pgn==='string'?s.pgn.replace(/\[[^\]]*\]/g,'').trim():'';
+    if(pgnMoves&&pgnMoves!=='*')g.loadPgn(s.pgn);
+    else if(typeof s.fen==='string')g.load(s.fen);
     game=g; playerColor=s.playerColor==='b'?'b':'w';
+    colorChoice=['w','b','random'].includes(s.colorChoice)?s.colorChoice:playerColor;
     level=[400,600,800,1000,1200,1400].includes(s.level)?s.level:800;
-    clocks={w:+s.clocks?.w||600,b:+s.clocks?.b||600};
-    coach=!!s.coach; losingStreak=+s.losingStreak||0; over=!!s.over; resultText=s.resultText||''; resultInfo=s.resultInfo||null;
+    tc=tcById(s.tcId||'10+0'); // old saves were a fixed 10:00 clock
+    clocks={w:Math.max(0,+s.clocks?.w||tc.base),b:Math.max(0,+s.clocks?.b||tc.base)};
+    coach=!!s.coach; over=!!s.over; resultText=s.resultText||''; resultInfo=s.resultInfo||null;
+    winnerColor=s.winnerColor==='w'||s.winnerColor==='b'?s.winnerColor:null;
+    orientation=s.orientation==='b'?'b':playerColor;
+    started=true; gameSeq++; thinking=false; selected=null;
+    reviewed=[];reviewMode=false;reviewIdx=-1;coachLines=[];styleKey='';drawOfferKey='';
     const h=game.history({verbose:true});
     lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
-    selected=null;reviewed=[];reviewMode=false;reviewIdx=-1;coachLines=[];
-    ($('#levelSel') as HTMLSelectElement).value=String(level);
-    ($('#colorSel') as HTMLSelectElement).value=playerColor;
-    $('#coachBtn').classList.toggle('on',coach);
-    if(over)showResultBanner()
-    buildSquares();syncBoard(game.fen());startClock();render();
-    return true;
-  }catch{return false}
+    exitReviewUI(); buildSquares(); syncBoard(game.fen());
+    if(over)showResultBanner(); else $('#resultBanner').style.display='none';
+    renderSetup(); render(); lastTickAt=Date.now();
+    // The clock does NOT run while the page is closed: saved clocks resume
+    // exactly as they were, so absence never steals time from either side.
+    if(!over){maybeYasmin();updateCoach()}
+  }catch(e){console.error('resume failed',e);showToast('المباراة المحفوظة ما اتفتحتش 🙏 ابدأ مباراة جديدة')}
 }
 
-// ---------- Game flow ----------
-function startClock(){clearInterval(clockTimer);clockTimer=setInterval(()=>{
-  if(over||reviewMode)return;
-  clocks[game.turn()]-=0.25; saveGame();
-  if(clocks[game.turn()]<=0){endGame(game.turn()===playerColor?'انتهى وقتك — فازت ياسمين':'انتهى وقت ياسمين — فزت يا محمد 🎉');return}
-  renderClocks();
-},250)}
-function newGame(){
-  game=new Chess();losingStreak=0;over=false;resultText='';resultInfo=null;$('#resultBanner').style.display='none';selected=null;lastMove=null;reviewed=[];reviewMode=false;reviewIdx=-1;filterCls=null;clocks={w:600,b:600};coachLines=[];coachSeq++;
-  $('#reviewBox').innerHTML='<p class="muted">لسه مفيش تحليل — اضغط «بدء / تحديث التحليل» وتظهر هنا الدقة وإحصاءات التصنيفات للاعبين.</p>';exitReviewUI();styleKey='';
-  buildSquares(); syncBoard(game.fen()); startClock(); render(); saveGame(); maybeYasmin(); updateCoach();
+// ---------- Setup screen ----------
+function renderSetup(){
+  $('#setupCard').style.display=started?'none':'block';
+  $('#gamePanel').style.display=started?'':'none';
+  document.querySelectorAll('#colorSeg button').forEach(b=>b.classList.toggle('on',(b as HTMLElement).dataset.color===colorChoice));
+  document.querySelectorAll('#levelSeg button').forEach(b=>b.classList.toggle('on',+((b as HTMLElement).dataset.level!)===level));
+  document.querySelectorAll('#tcGrid button').forEach(b=>b.classList.toggle('on',(b as HTMLElement).dataset.tc===tc.id));
+  document.querySelectorAll('#coachSeg button').forEach(b=>b.classList.toggle('on',((b as HTMLElement).dataset.coach==='1')===coach));
+  const rb=$('#resumeBtn');
+  if(!started&&pendingSave){
+    const moves=pendingSave.pgn?pendingSave.pgn.split(/\s+/).filter((x:string)=>/^\d+\./.test(x)).length:0;
+    const col=pendingSave.playerColor==='b'?'بالأسود':'بالأبيض';
+    const t=tcById(pendingSave.tcId||'10+0');
+    rb.style.display='block';
+    rb.textContent=pendingSave.over
+      ?`👁️ عرض مباراتك الأخيرة (${col} · ${t.label} · ${pendingSave.resultText||'انتهت'})`
+      :`▶ استئناف المباراة المحفوظة (${col} · مستوى ${pendingSave.level||800} · ${t.label} · وصلت للنقلة ${moves})`;
+  }else rb.style.display='none';
+}
+function showSetup(){
+  // Leaving a live game for setup keeps it saved and resumable.
+  if(started&&!over)saveGame();
+  started=false; gameSeq++; thinking=false; selected=null; coachLines=[];
+  engine.cancelTag('yasmin'); engine.cancelTag('coach');
+  pendingSave=readSave();
+  game=new Chess(); over=false; resultText=''; resultInfo=null; winnerColor=null; lastMove=null;
+  reviewed=[]; reviewMode=false; reviewIdx=-1; styleKey='';
+  playerColor=colorChoice==='b'?'b':'w'; orientation=playerColor;
+  clocks={w:tc.base,b:tc.base};
+  exitReviewUI(); $('#resultBanner').style.display='none'; $('#drawOffer').style.display='none';
+  buildSquares(); syncBoard(game.fen()); renderSetup(); render();
+  window.scrollTo({top:0});
+}
+function startGame(rematch=false){
+  if(rematch){
+    // Same settings; colors swap (random choice is re-drawn).
+    if(colorChoice==='random')playerColor=Math.random()<0.5?'w':'b';
+    else playerColor=playerColor==='w'?'b':'w';
+  }else{
+    playerColor=colorChoice==='random'?(Math.random()<0.5?'w':'b'):colorChoice;
+  }
+  orientation=playerColor;
+  game=new Chess(); started=true; gameSeq++; thinking=false; over=false;
+  resultText=''; resultInfo=null; winnerColor=null; selected=null; lastMove=null;
+  reviewed=[]; reviewMode=false; reviewIdx=-1; filterCls=null; coachLines=[]; styleKey=''; drawOfferKey='';
+  clocks={w:tc.base,b:tc.base}; lowTimeWarned={w:false,b:false};
+  $('#resultBanner').style.display='none'; $('#drawOffer').style.display='none';
+  $('#reviewBox').innerHTML='<p class="muted">لسه مفيش تحليل — اضغط «بدء / تحديث التحليل» وتظهر هنا الدقة وإحصاءات التصنيفات للاعبين.</p>';
+  exitReviewUI(); buildSquares(); syncBoard(game.fen());
+  saveSettings(); renderSetup(); render(); lastTickAt=Date.now(); saveGame();
+  window.scrollTo({top:0});
+  maybeYasmin(); updateCoach();
+}
+
+// ---------- Clock ----------
+function canMate(color:string):boolean{
+  // Could `color` deliver checkmate by any legal sequence? (flag-fall rule)
+  const mine:any[]=[], theirs:any[]=[];
+  for(const row of game.board())for(const pc of row)if(pc)(pc.color===color?mine:theirs).push(pc);
+  if(mine.some(p=>['p','r','q'].includes(p.type)))return true;
+  const minors=mine.filter(p=>p.type==='b'||p.type==='n');
+  if(minors.length>=2)return true; // e.g. K+B+N or K+N+N: mate position exists
+  if(minors.length===1){
+    // A lone minor can only mate if the defender has a piece that can block
+    // an escape square; against a bare king it can never mate.
+    return theirs.some(p=>p.type!=='k');
+  }
+  return false;
+}
+function flagFall(color:'w'|'b'){
+  clocks[color]=0;
+  const opp=color==='w'?'b':'w';
+  if(!canMate(opp)){endGame('تعادل — انتهى الوقت والخصم بلا مادة كافية للمات 🤝','time + insufficient material',null);return}
+  endGame(color===playerColor?'انتهى وقتك — فازت ياسمين':'انتهى وقت ياسمين — فزت يا محمد 🎉','time',opp);
+}
+function startClock(){
+  clearInterval(clockTimer); lastTickAt=Date.now();
+  clockTimer=setInterval(()=>{
+    const now=Date.now(), dt=(now-lastTickAt)/1000; lastTickAt=now;
+    if(!clockRunning())return;
+    const turn=game.turn() as 'w'|'b';
+    clocks[turn]-=dt;
+    if(clocks[turn]<=10&&!lowTimeWarned[turn]){lowTimeWarned[turn]=true;sound('check')}
+    if(clocks[turn]<=0){flagFall(turn);render();return}
+    renderClocks();
+    if(now-lastSaveAt>1000){lastSaveAt=now;saveGame()}
+  },100);
 }
 function showResultBanner(){
   if(!resultInfo)return;
@@ -413,36 +574,56 @@ function showResultBanner(){
   $('#resultBanner').style.display='block';
   $('#resultBanner').className=resultInfo.title==='You Won!'?'win':resultInfo.title==='Draw'?'draw':'lose';
 }
-function endGame(text:string,reason?:string){if(over)return;over=true;resultText=text;
-  const mate=game.isCheckmate();
-  const winnerColor:string|null=mate?(game.turn()==='w'?'b':'w')
-    :text.includes('فزت')?playerColor:text.includes('فازت ياسمين')?(playerColor==='w'?'b':'w'):null;
-  const why=reason||(mate?'checkmate':game.isStalemate()?'stalemate':text.includes('وقت')?'time':text.includes('استسلمت')?'resign':'draw');
-  resultInfo=winnerColor===null
-    ?{title:'Draw',sub:`Draw · ${why}`}
-    :{title:winnerColor===playerColor?'You Won!':'Yasmin Won',
-      sub:`${winnerColor==='w'?'White':'Black'} Won · ${why}`};
+function endGame(text:string,reason:string,winner:'w'|'b'|null){
+  if(over)return; over=true; resultText=text; winnerColor=winner;
+  resultInfo=winner===null
+    ?{title:'Draw',sub:`Draw · ${reason}`}
+    :{title:winner===playerColor?'You Won!':'Yasmin Won',
+      sub:`${winner==='w'?'White':'Black'} Won · ${reason}`};
+  $('#drawOffer').style.display='none';
   showResultBanner();
-  const hist=store.get('yc-history',[]);hist.unshift({date:new Date().toISOString(),result:text,moves:game.history().join(' '),level});store.set('yc-history',hist.slice(0,50));renderHistory();render();saveGame();}
-function checkEnd(){if(game.isCheckmate()){endGame(game.turn()===playerColor?'كش مات — فازت ياسمين':'كش مات — فزت يا محمد 🎉');return true}
-  if(game.isDraw()||game.isStalemate()){endGame('تعادل 🤝');return true}return false}
+  const hist=store.get('yc-history',[]);
+  hist.unshift({date:new Date().toISOString(),result:text,moves:game.history().join(' '),level,tc:tc.label});
+  store.set('yc-history',hist.slice(0,50)); renderHistory(); render(); saveGame();
+}
+function checkEnd(){
+  if(game.isCheckmate()){const w=game.turn()==='w'?'b':'w';
+    endGame(w===playerColor?'كش مات — فزت يا محمد 🎉':'كش مات — فازت ياسمين','checkmate',w);return true}
+  if(game.isStalemate()){endGame('تعادل — جمود (لا نقلات قانونية) 🤝','stalemate',null);return true}
+  if(game.isThreefoldRepetition()){endGame('تعادل — تكرار الوضع ثلاث مرات 🤝','threefold repetition',null);return true}
+  if(game.isInsufficientMaterial()){endGame('تعادل — مادة غير كافية للمات 🤝','insufficient material',null);return true}
+  if(game.isDraw()){endGame('تعادل — قاعدة الخمسين نقلة 🤝','fifty-move rule',null);return true}
+  return false;
+}
 function applyMove(m:any){
+  // Fischer increment: added only after the move is completed.
+  if(tc.base>0&&tc.inc>0)clocks[m.color as 'w'|'b']+=tc.inc;
+  lastTickAt=Date.now();
   lastMove={from:m.from,to:m.to};
   syncBoard(game.fen(),m.from+m.to+(m.promotion||''));
   sound(game.inCheck()?'check':m.captured?'capture':(m.flags?.includes('k')||m.flags?.includes('q'))?'castle':'move');
   render(); saveGame();
 }
 function tryMove(from:string,to:string,promo='q'):boolean{
-  if(over||thinking||reviewMode||game.turn()!==playerColor)return false;
+  if(!started||over||thinking||reviewMode||game.turn()!==playerColor)return false;
+  if(tc.base>0&&clocks[playerColor]<=0){flagFall(playerColor);return false}
   const piece=game.get(from as any);
   if(piece?.type==='p'&&(to[1]==='8'||to[1]==='1')&&promo==='ask'){showPromo(from,to);return false}
   let m:any;try{m=game.move({from,to,promotion:promo})}catch{return false}
   if(!m)return false; selected=null;invalidateCoach();applyMove(m);
   if(!checkEnd())maybeYasmin(); return true;
 }
-function showPromo(from:string,to:string){const d=document.createElement('div');d.className='promo';
-  d.innerHTML=`<div>${['q','r','b','n'].map(p=>`<button data-p="${p}"><img alt="" src="/pieces/${playerColor}${p.toUpperCase()}.svg"></button>`).join('')}</div>`;wrap.appendChild(d);
-  d.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{d.remove();tryMove(from,to,(b as HTMLElement).dataset.p)}));}
+function showPromo(from:string,to:string){
+  wrap.querySelector('.promo')?.remove();
+  const d=document.createElement('div');d.className='promo';
+  d.innerHTML=`<div>${['q','r','b','n'].map(p=>`<button data-p="${p}"><img alt="" src="/pieces/${playerColor}${p.toUpperCase()}.svg"></button>`).join('')}<button data-p="cancel" class="promoCancel">✖</button></div>`;
+  wrap.appendChild(d);
+  d.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{
+    d.remove();
+    const v=(b as HTMLElement).dataset.p!;
+    if(v!=='cancel')tryMove(from,to,v); else{selected=from;updateHighlights()}
+  }));
+}
 // ---------- Endgame conversion helpers ----------
 const PIECE_CP:Record<string,number>={p:100,n:320,b:330,r:500,q:900,k:0};
 function materialDiffCp(forColor:string){ // + = forColor is up material
@@ -464,10 +645,23 @@ function evalForYasmin(line:Line,sideToMove:string,yasminColor:string):{cp:numbe
   const sign=sideToMove===yasminColor?1:-1;
   return {cp:line.cp*sign,mate:line.mate===null?null:line.mate*sign};
 }
-function hopelessForYasmin(cpY:number,mateY:number|null,materialY:number):boolean{
-  if(materialY>=300)return false; // safety: never resign up a full piece+
-  if(mateY!==null)return mateY<0&&mateY>=-5; // Yasmin gets mated in <=5
-  return cpY<=-800;
+// Mohamed's rule: Yasmin never resigns merely for being lost. She defends
+// with her best until the forced mate against her is clear within 2 moves,
+// so he sees the mating variation and learns to finish. Mate in 1 is played
+// out (he delivers it himself). Never resign while materially ahead.
+function shouldResignYasmin(mateY:number|null,materialY:number):boolean{
+  if(materialY>=300)return false;
+  return mateY===-2;
+}
+function fallbackMove():string|null{
+  // Legal move if the engine ever fails, so the game can never freeze:
+  // best capture, else a check, else a central developing move.
+  const moves=game.moves({verbose:true}) as any[];
+  if(!moves.length)return null;
+  const score=(m:any)=>(m.captured?PIECE_CP[m.captured]:0)+(m.san.includes('#')?100000:m.san.includes('+')?150:0)
+    +(m.promotion?800:0)+(['d4','e4','d5','e5'].includes(m.to)?30:0)+(m.piece==='n'||m.piece==='b'?10:0);
+  moves.sort((a,b)=>score(b)-score(a));
+  const m=moves[0]; return m.from+m.to+(m.promotion||'');
 }
 function positionKey(fen:string){return fen.split(' ').slice(0,4).join(' ')}
 function seenCount(fen:string){ // how often this position already occurred in the game
@@ -483,69 +677,116 @@ function repeatsAfter(uci:string){ // would this move create a 3rd occurrence?
   return seenCount(g.fen())>=2;
 }
 async function maybeYasmin(){
-  if(over||game.turn()===playerColor)return; thinking=true;render();
+  if(!started||over||game.turn()===playerColor)return;
+  const seq=gameSeq, fen0=game.fen();
+  thinking=true; render();
   const t0=Date.now();
   const yasminColor=playerColor==='w'?'b':'w';
-  const endgame=isEndgame();
-  // Deeper search in the endgame so conversion is precise, still snappy.
-  let lines=await engine.analyze(game.fen(),6,endgame?1200:(level>=1200?900:650));
-  // Clearly winning but not yet endgame: one deeper look to convert cleanly.
-  if(lines.length&&!endgame&&(lines[0].cp>=300||(lines[0].mate!==null&&lines[0].mate>0)))
-    lines=await engine.analyze(game.fen(),6,1100);
-  let uci=lines[0]?.move;
-  if(lines.length){
-    // Lines are scored for the side to move = Yasmin here; convert explicitly.
-    const ev=evalForYasmin(lines[0],game.turn(),yasminColor);
-    const best=ev.cp, bestMate=ev.mate;
-    // Hopelessly lost for several of her turns in a row: resign politely
-    // instead of dragging the game out. (Bug fixed: mate sign was inverted,
-    // so a winning mate for Yasmin counted as "hopeless".)
-    if(hopelessForYasmin(best,bestMate,materialDiffCp(yasminColor)))losingStreak++;
-    else losingStreak=0;
-    if(losingStreak>=3){
-      thinking=false;render();
-      endGame('استسلمت ياسمين بأدب — فزت يا محمد 🎉','resign');
-      return;
+  try{
+    const endgame=isEndgame();
+    // Search budget respects Yasmin's own clock: fast in bullet/blitz,
+    // human in rapid/classical, never enough to flag herself thinking.
+    let budget=endgame?1200:(level>=1200?900:650);
+    if(tc.base>0){
+      const rem=clocks[yasminColor];
+      const byTc=tc.base<=60?420:tc.base<=180?650:tc.base<=300?850:tc.base<=600?1100:1400;
+      budget=Math.min(budget,byTc,Math.max(140,rem*220));
+      if(rem<10)budget=Math.min(budget,220);
+      if(rem<3)budget=Math.min(budget,110);
     }
-    const legal=new Map(game.moves({verbose:true}).map((m:any)=>[m.from+m.to+(m.promotion||''),m]));
-    const capVal=(u:string)=>{const m=legal.get(u)||legal.get(u.slice(0,4));return m?.captured?({p:1,n:3,b:3,r:5,q:9} as any)[m.captured]:0};
-    const second=lines[1];
-    // Strict guard: never pass up a clearly winning capture / free piece,
-    // and never walk into mate when an alternative exists.
-    const bestIsWinningCapture=capVal(lines[0].move)>=1&&(!second||best-second.cp>=70);
-    // Conversion mode: clearly winning (eval or a whole piece up) or any
-    // endgame — no random window, always the engine's best move, so a won
-    // game actually finishes instead of wandering.
-    const converting=endgame||best>=300||materialDiffCp(yasminColor)>=300
-      ||(bestMate!==null&&bestMate>0);
-    if(converting){
-      uci=lines[0].move;
-      // Winning: never repeat the position a 3rd time if a still-winning
-      // alternative exists (engine best already prefers mate/promotion/
-      // simplification; this only breaks repetition loops).
-      if(best>150&&repeatsAfter(uci)){
-        const alt=lines.find(l=>l.move!==uci&&l.cp>=150&&!repeatsAfter(l.move)
-          &&!(l.mate!==null&&l.mate<0));
-        if(alt)uci=alt.move;
+    // Race the engine against a hard deadline: a wedged worker must never
+    // freeze the game (Mohamed: «مكملتش ولا مباراة»).
+    const analyzeSafe=async(ms:number):Promise<Line[]>=>{
+      const raced=await Promise.race([
+        engine.analyze(game.fen(),6,ms,'yasmin'),
+        new Promise<Line[]>(r=>setTimeout(()=>r([]),ms+2500)),
+      ]);
+      if(!raced.length)engine.cancelTag('yasmin');
+      return raced;
+    };
+    let lines=await analyzeSafe(budget);
+    if(seq!==gameSeq||game.fen()!==fen0)return;
+    if(lines.length&&!endgame&&(lines[0].cp>=300||(lines[0].mate!==null&&lines[0].mate>0))
+       &&(tc.base===0||(tc.base>=300&&clocks[yasminColor]>30)))
+      lines=await analyzeSafe(1100);
+    if(seq!==gameSeq||game.fen()!==fen0)return;
+    let uci:string|undefined=lines[0]?.move;
+    if(lines.length){
+      const ev=evalForYasmin(lines[0],game.turn(),yasminColor);
+      const best=ev.cp, bestMate=ev.mate;
+      if(shouldResignYasmin(bestMate,materialDiffCp(yasminColor))){
+        thinking=false; render();
+        endGame('استسلمت ياسمين — المات صار واضحًا، فزت يا محمد 🎉','resign',playerColor);
+        return;
       }
-    }else if((bestMate!==null&&bestMate>0)||bestIsWinningCapture){
-      uci=lines[0].move;
-    }else{
-      // Small human variety, but a tight window: no illogical carelessness.
-      const windowCp:Record<number,number>={400:150,600:90,800:35,1000:25,1200:15,1400:8};
-      const cap:Record<number,number>={400:250,600:150,800:70,1000:55,1200:40,1400:25};
-      const lim=Math.min(windowCp[level]??35,cap[level]??70);
-      const cands=lines.filter(l=>l===lines[0]||(best-l.cp<=lim&&!(l.mate!==null&&l.mate<0)));
-      const pool=cands.length?cands:[lines[0]];
-      const pick=pool[Math.min(pool.length-1,Math.floor(Math.pow(Math.random(),1.6)*pool.length))];
-      uci=pick.move;
+      const legal=new Map(game.moves({verbose:true}).map((m:any)=>[m.from+m.to+(m.promotion||''),m]));
+      const capVal=(u:string)=>{const m=legal.get(u)||legal.get(u.slice(0,4));return m?.captured?({p:1,n:3,b:3,r:5,q:9} as any)[m.captured]:0};
+      const second=lines[1];
+      const bestIsWinningCapture=capVal(lines[0].move)>=1&&(!second||best-second.cp>=70);
+      const converting=endgame||best>=300||materialDiffCp(yasminColor)>=300
+        ||(bestMate!==null&&bestMate>0);
+      if(converting){
+        uci=lines[0].move;
+        if(best>150&&repeatsAfter(uci)){
+          const alt=lines.find(l=>l.move!==uci&&l.cp>=150&&!repeatsAfter(l.move)
+            &&!(l.mate!==null&&l.mate<0));
+          if(alt)uci=alt.move;
+        }
+      }else if((bestMate!==null&&bestMate>0)||bestIsWinningCapture){
+        uci=lines[0].move;
+      }else{
+        const windowCp:Record<number,number>={400:150,600:90,800:35,1000:25,1200:15,1400:8};
+        const cap:Record<number,number>={400:250,600:150,800:70,1000:55,1200:40,1400:25};
+        const lim=Math.min(windowCp[level]??35,cap[level]??70);
+        const cands=lines.filter(l=>l===lines[0]||(best-l.cp<=lim&&!(l.mate!==null&&l.mate<0)));
+        const pool=cands.length?cands:[lines[0]];
+        const pick=pool[Math.min(pool.length-1,Math.floor(Math.pow(Math.random(),1.6)*pool.length))];
+        uci=pick.move;
+      }
     }
+    if(!uci)uci=fallbackMove()||undefined; // engine failed: still move, legally
+    // Short human pause, scaled to the clock so bullet stays bullet.
+    const pauseTarget=tc.base>0&&tc.base<=60?260:tc.base>0&&tc.base<=180?450:650+Math.random()*700;
+    const wait=Math.max(0,pauseTarget-(Date.now()-t0));
+    if(wait)await new Promise(r=>setTimeout(r,wait));
+    if(seq!==gameSeq||game.fen()!==fen0||over)return;
+    if(tc.base>0&&clocks[yasminColor]<=0){flagFall(yasminColor);return}
+    thinking=false;
+    let moved=false;
+    if(uci){try{const m=game.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]||'q'});
+      if(m){applyMove(m);moved=true}}catch{}}
+    if(!moved){ // last resort: any legal move rather than a frozen board
+      const fb=fallbackMove();
+      if(fb){try{const m=game.move({from:fb.slice(0,2),to:fb.slice(2,4),promotion:fb[4]||'q'});
+        if(m)applyMove(m)}catch{}}
+    }
+    render();
+    if(!checkEnd()){
+      maybeOfferDraw(yasminColor);
+      updateCoach();
+    }
+  }catch(e){
+    console.error('maybeYasmin failed',e);
+    if(seq===gameSeq&&!over&&game.turn()!==playerColor){
+      const fb=fallbackMove();
+      if(fb){try{const m=game.move({from:fb.slice(0,2),to:fb.slice(2,4),promotion:fb[4]||'q'});
+        if(m)applyMove(m)}catch{}}
+      if(!checkEnd())updateCoach();
+    }
+  }finally{
+    if(seq===gameSeq){thinking=false;render()}
   }
-  const wait=Math.max(0,650+Math.random()*700-(Date.now()-t0));
-  await new Promise(r=>setTimeout(r,wait));
-  thinking=false;
-  if(uci){try{const m=game.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]||'q'});if(m)applyMove(m)}catch{}}
-  render(); if(!checkEnd())updateCoach();
+}
+function maybeOfferDraw(yasminColor:string){
+  // Yasmin offers a draw only in a genuinely drawn-looking position:
+  // position already repeated, material level, enough moves played.
+  if(!started||over||game.history().length<30)return;
+  const key=positionKey(game.fen());
+  if(key===drawOfferKey)return;
+  if(seenCount(game.fen())>=2&&Math.abs(materialDiffCp(yasminColor))<=100){
+    drawOfferKey=key;
+    $('#drawOffer').style.display='flex';
+  }
 }
 let coachSeq=0;
 function invalidateCoach(){coachSeq++;engine.cancelTag('coach');coachLines=[];drawArrows()}
@@ -557,6 +798,7 @@ async function updateCoach(){
     setTimeout(()=>{if(coach&&!reviewing)updateCoach()},2500);
     return;
   }
+  if(!started){card.style.display='none';return}
   if(over){invalidateCoach();$('#coachList').innerHTML='<span class="muted">انتهت المباراة</span>';return}
   if(reviewMode||game.turn()!==playerColor){
     invalidateCoach();
@@ -596,9 +838,9 @@ async function updateCoach(){
 // ---------- Board input: tap + drag following the finger ----------
 let dragSq:string|null=null,dragEl:HTMLElement|null=null,dragMoved=false;
 function sqAt(e:PointerEvent){const r=wrap.getBoundingClientRect();const x=Math.floor((e.clientX-r.left)/r.width*8),y=Math.floor((e.clientY-r.top)/r.height*8);
-  if(x<0||x>7||y<0||y>7)return null;const f=playerColor==='w'?x:7-x,rr=playerColor==='w'?7-y:y;return FILES[f]+(rr+1)}
+  if(x<0||x>7||y<0||y>7)return null;const f=orientation==='w'?x:7-x,rr=orientation==='w'?7-y:y;return FILES[f]+(rr+1)}
 wrap.addEventListener('pointerdown',e=>{
-  const sq=sqAt(e); if(!sq||over||thinking||reviewMode||game.turn()!==playerColor)return;
+  const sq=sqAt(e); if(!sq||!started||over||thinking||reviewMode||game.turn()!==playerColor)return;
   e.preventDefault();
   if(selected&&selected!==sq){if(tryMove(selected,sq,'ask'))return}
   const p=game.get(sq as any);
@@ -716,6 +958,9 @@ async function analyzeGame(onProgress?:(done:number,total:number)=>void):Promise
     else posLines.push(await engine.analyze(fens[i],2,ANALYSIS_MS));
     for(const cb of analysisProgressCbs)try{cb(Math.min(i+1,hist.length),hist.length)}catch{}
   }
+  const emptyCount=posLines.filter(l=>l!==null&&!l.length).length;
+  if(hist.length&&emptyCount>Math.max(2,hist.length/2))
+    throw new Error('engine returned no lines for most positions');
   const depths=posLines.filter(Boolean).map(l=>l![0]?.depth||0).filter(d=>d>0);
   analysisDepth=depths.length?Math.round(depths.reduce((a,b)=>a+b,0)/depths.length):0;
   reviewed=[];
@@ -901,7 +1146,7 @@ async function copyText(text:string):Promise<boolean>{
 async function shareGame(){
   const hist=game.history();
   const moves=hist.map((m,i)=>i%2===0?`${i/2+1}. ${m}`:m).join(' ');
-  lastShareText=`يا ياسمين، دي مباراتنا (مستوى ${level}، أنا لعبت ${playerColor==='w'?'بالأبيض':'بالأسود'})${over?` — النتيجة: ${resultText}`:''}\n${moves||'(لسه مفيش نقلات)'}\nPGN: ${game.pgn()||'-'}`;
+  lastShareText=`يا ياسمين، دي مباراتنا (مستوى ${level}، التوقيت ${tc.label}، أنا لعبت ${playerColor==='w'?'بالأبيض':'بالأسود'})${over?` — النتيجة: ${resultText}`:''}\n${moves||'(لسه مفيش نقلات)'}\nPGN: ${game.pgn()||'-'}`;
   const cardEl=$('#shareCard'), msg=$('#shareMsg'), box=$('#shareText') as HTMLTextAreaElement, apps=$('#shareAppsBtn');
   const copied=await copyText(lastShareText);
   if(copied){
@@ -1307,6 +1552,7 @@ function showTab(name:string,trigger=true){
   if(name==='game')$('#gameTab').prepend($('#boardBlock'));
   if(name==='review')$('#boardSlotReview').appendChild($('#boardBlock'));
   window.scrollTo({top:0});
+  if(name==='game'&&reviewMode){exitReviewUI();syncBoard(game.fen())}
   if(!trigger)return;
   if(name==='review')enterReviewTab();
   else if(name==='style'){if(styleKey!==styleStateKey())openStylePage()}
@@ -1328,14 +1574,93 @@ function enterReviewTab(){
 }
 
 // ---------- Wire ----------
-$('#newBtn').addEventListener('click',newGame);$('#againBtn').addEventListener('click',newGame);
-$('#levelSel').addEventListener('change',e=>{level=+(e.target as HTMLSelectElement).value;render();saveGame()});
-$('#colorSel').addEventListener('change',e=>{playerColor=(e.target as HTMLSelectElement).value as any;newGame()});
-$('#coachBtn').addEventListener('click',()=>{coach=!coach;$('#coachBtn').classList.toggle('on',coach);saveGame();updateCoach()});
-$('#undoBtn').addEventListener('click',()=>{if(thinking||reviewMode)return;game.undo();game.undo();over=false;resultInfo=null;$('#resultBanner').style.display='none';reviewed=[];styleKey='';
-  const h=game.history({verbose:true});lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
-  syncBoard(game.fen());render();saveGame();updateCoach()});
-$('#resignBtn').addEventListener('click',()=>endGame('استسلمت — فازت ياسمين'));
+// Setup screen choices (preview orientation/clock update immediately,
+// but nothing starts until «ابدأ اللعب»)
+document.querySelectorAll('#colorSeg button').forEach(b=>b.addEventListener('click',()=>{
+  colorChoice=(b as HTMLElement).dataset.color as any;
+  playerColor=colorChoice==='b'?'b':'w'; orientation=playerColor;
+  buildSquares(); syncBoard(game.fen()); saveSettings(); renderSetup(); render();
+}));
+document.querySelectorAll('#levelSeg button').forEach(b=>b.addEventListener('click',()=>{
+  level=+(b as HTMLElement).dataset.level!; saveSettings(); renderSetup(); render();
+}));
+document.querySelectorAll('#tcGrid button').forEach(b=>b.addEventListener('click',()=>{
+  tc=tcById((b as HTMLElement).dataset.tc!);
+  if(!started)clocks={w:tc.base,b:tc.base};
+  saveSettings(); renderSetup(); render();
+}));
+document.querySelectorAll('#coachSeg button').forEach(b=>b.addEventListener('click',()=>{
+  coach=(b as HTMLElement).dataset.coach==='1'; saveSettings(); renderSetup(); render();
+}));
+$('#startBtn').addEventListener('click',()=>startGame(false));
+$('#resumeBtn').addEventListener('click',()=>resumeSaved());
+$('#newBtn').addEventListener('click',()=>{
+  if(started&&!over&&game.history().length&&!confirm('تسيب المباراة الحالية وترجع للإعداد؟ هتفضل محفوظة وتقدر تستأنفها.'))return;
+  showSetup();
+});
+$('#againBtn').addEventListener('click',()=>{showTab('game',false);showSetup()});
+$('#rematchBtn').addEventListener('click',()=>startGame(true));
+$('#resultRematch').addEventListener('click',()=>startGame(true));
+$('#resultNew').addEventListener('click',()=>showSetup());
+$('#resultReview').addEventListener('click',()=>runReview());
+$('#resultStyle').addEventListener('click',()=>openStylePage());
+$('#resultShare').addEventListener('click',()=>shareGame());
+$('#resultGif').addEventListener('click',()=>{
+  const c=$('#gifCard');c.style.display='block';c.scrollIntoView({behavior:'smooth',block:'nearest'});
+});
+$('#coachBtn').addEventListener('click',()=>{
+  coach=!coach; saveSettings(); renderSetup();
+  if(started&&!over)saveGame();
+  render(); updateCoach();
+});
+$('#undoBtn').addEventListener('click',()=>{
+  if(!started||reviewMode)return;
+  gameSeq++; engine.cancelTag('yasmin'); thinking=false;
+  // Undo back to Mohamed's turn (one ply if he just moved as Black, etc.)
+  let undone=0;
+  while(game.history().length&&undone<2){
+    if(!game.undo())break; undone++;
+    if(game.turn()===playerColor)break;
+  }
+  if(!undone)return;
+  over=false; resultInfo=null; winnerColor=null; resultText='';
+  $('#resultBanner').style.display='none'; $('#drawOffer').style.display='none';
+  reviewed=[]; styleKey=''; selected=null;
+  const h=game.history({verbose:true});
+  lastMove=h.length?{from:h[h.length-1].from,to:h[h.length-1].to}:null;
+  syncBoard(game.fen()); render(); saveGame();
+  if(game.turn()!==playerColor)maybeYasmin(); else updateCoach();
+});
+$('#drawBtn').addEventListener('click',()=>{
+  if(!started||over)return;
+  const yasminColor=playerColor==='w'?'b':'w';
+  const matY=materialDiffCp(yasminColor);
+  const repeated=seenCount(game.fen())>=2;
+  // Yasmin accepts when the position is genuinely drawish or worse for her;
+  // she declines while clearly winning, like a real opponent.
+  if(game.history().length>=20&&(repeated||matY<=-100||(Math.abs(matY)<=100&&(isEndgame()||game.history().length>=30)))){
+    endGame('تعادل باتفاق الطرفين 🤝','draw agreement',null);
+  }else{
+    showToast(game.history().length<20
+      ?'ياسمين: لسه بدري على التعادل يا محمد، كمّل لعب 💪'
+      :'ياسمين رفضت التعادل — شايفة إن موقفها أحسن، ورّيها العكس 💪');
+  }
+});
+$('#drawAccept').addEventListener('click',()=>{
+  if(started&&!over)endGame('تعادل باتفاق الطرفين 🤝','draw agreement',null);
+});
+$('#drawDecline').addEventListener('click',()=>{$('#drawOffer').style.display='none'});
+$('#resignBtn').addEventListener('click',()=>{
+  if(!started||over)return;
+  if(game.history().length&&!confirm('تستسلم فعلًا يا محمد؟'))return;
+  gameSeq++; engine.cancelTag('yasmin'); thinking=false;
+  endGame('استسلمت — فازت ياسمين','resign',playerColor==='w'?'b':'w');
+});
+$('#flipBtn').addEventListener('click',()=>{
+  orientation=orientation==='w'?'b':'w';
+  buildSquares(); syncBoard(reviewMode&&reviewIdx>=0?reviewed[reviewIdx].fenAfter:game.fen());
+  render();
+});
 $('#fsBtn').addEventListener('click',()=>{const el=document.documentElement;document.fullscreenElement?document.exitFullscreen():el.requestFullscreen?.()});
 $('#shareBtn').addEventListener('click',()=>shareGame());
 $('#shareClose').addEventListener('click',()=>{$('#shareCard').style.display='none'});
@@ -1378,5 +1703,12 @@ function showToast(msg:string){
 window.addEventListener('error',e=>{console.error('window error',e.message);showToast('حصل خطأ صغير يا محمد 🙏 جرّب تدوس الزر تاني، ولو اتكرر اعمل ريفريش')});
 window.addEventListener('unhandledrejection',e=>{console.error('unhandled rejection',e.reason);showToast('حصل خطأ صغير يا محمد 🙏 جرّب تدوس الزر تاني، ولو اتكرر اعمل ريفريش')});
 
-renderPlan();renderHistory();if(!loadGame())newGame();
-engine.init().then(()=>{render();maybeYasmin();updateCoach()});
+loadSettings();
+pendingSave=readSave();
+playerColor=(colorChoice as string)==='b'?'b':'w'; orientation=playerColor;
+clocks={w:tc.base,b:tc.base};
+buildSquares(); syncBoard(game.fen());
+renderPlan(); renderHistory(); renderSetup(); render(); startClock();
+engine.init().then(()=>render());
+window.addEventListener('beforeunload',()=>{if(started&&!over)saveGame()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&started&&!over)saveGame()});
