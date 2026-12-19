@@ -7,7 +7,9 @@
 - استخراج المنطق النقي إلى `src/logic.ts` مع 19 اختبار وحدة (Vitest).
 - اختبارات متصفح Playwright بمقاس هاتف: بدء/ساعة/مات كامل/تحليل/تمرين/
   مشاركة/GIF/وقت/استئناف، صفر أخطاء console.
-- CI على GitHub Actions: typecheck صارم، oxlint، Prettier، اختبارات، بناء.
+- CI جاهز في `docs/github-actions-ci.yml` (typecheck صارم، oxlint، Prettier،
+  اختبارات، بناء، e2e) — تفعيله بلصق واحد في GitHub لعدم امتلاك التطبيق
+  صلاحية workflows.
 - أداء: تحميل كسول لـ gifenc، كاش immutable للأصول ذات البصمة،
   index بلا كاش، manifest بلا service worker (تجنبًا لنسخة قديمة).
 - متانة: مخطط حفظ بإصدار وتحقق، سجل أخطاء محلي قابل للنسخ، تنبيه عند

@@ -16,8 +16,11 @@ npm run build        # dist/ + نسخ ملفات المحرك إلى dist/engine
 
 النشر: دفع إلى `main` في GitHub، وVercel ينشر تلقائيًا (`vercel.json`:
 إطار Vite، مخرجات `dist`، ترويسات COOP/COEP لتشغيل المحرك متعدد الخيوط).
-GitHub Actions (`.github/workflows/ci.yml`) يشغّل فحص الأنواع واللينت
-واختبارات الوحدة والبناء واختبارات المتصفح عند كل دفع وطلب سحب.
+GitHub Actions يشغّل فحص الأنواع واللينت واختبارات الوحدة والبناء
+واختبارات المتصفح عند كل دفع وطلب سحب. ملف الـworkflow جاهز في
+`docs/github-actions-ci.yml`؛ تفعيله يحتاج نسخ محتواه إلى
+`.github/workflows/ci.yml` من واجهة GitHub مرة واحدة، لأن تطبيق Muse
+لا يملك صلاحية `workflows` للدفع المباشر (403 مؤكد بالتجربة).
 
 ## المعمارية
 
