@@ -2,7 +2,7 @@ import { Chess } from 'chess.js';
 import {
   winPct, accuracyFromLosses, classifyMove, shouldResignYasmin, evalForYasmin,
   clockShouldRun, tickClock, addIncrement, fmtClock as fmtClockPure, canMateWith,
-  validateSavedGame, SAVE_VERSION,
+  validateSavedGame, SAVE_VERSION, pickLineIndex, levelProfile, bookMove,
   type Cls, type EngineLine as Line,
 } from './logic';
 import './style.css';
@@ -34,7 +34,15 @@ class Engine{
         this.w.onerror=()=>{this.ready=false;renderEngine();this.restart()};
         this.send('uci');
         await new Promise<void>((res)=>{const t=setInterval(()=>{if(this.ready){clearInterval(t);res()}},100);setTimeout(()=>{clearInterval(t);res()},15000)});
-        if(this.ready){this.send('setoption name Hash value 64'); this.send('isready');}
+        if(this.ready){
+          // Use the multi-thread build properly when cross-origin isolated;
+          // Hash sized to the device so a phone is not starved of memory.
+          const cores=(navigator as any).hardwareConcurrency||4;
+          if(multi)this.send(`setoption name Threads value ${Math.max(1,Math.min(4,cores-1))}`);
+          const mem=(navigator as any).deviceMemory||4;
+          this.send(`setoption name Hash value ${mem>=8?128:64}`);
+          this.send('isready');
+        }
       }catch{ this.w=null; this.ready=false; }
       renderEngine();
     })();
@@ -638,6 +646,22 @@ function fallbackMove():string|null{
   moves.sort((a,b)=>score(b)-score(a));
   const m=moves[0]; return m.from+m.to+(m.promotion||'');
 }
+function hangsCpAfter(uci:string):number{
+  // Net material (cp) the opponent wins by a capture after this move,
+  // counting a recapture on the same square. Guards Yasmin's human variety:
+  // she may err like an 800, but never hang a minor piece or more for free.
+  const g=new Chess(game.fen());
+  try{if(!g.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]||'q'}))return 0}catch{return 0}
+  let worst=0;
+  for(const m of g.moves({verbose:true}) as any[]){
+    if(!m.captured)continue;
+    const g2=new Chess(g.fen()); g2.move(m);
+    const recap=(g2.moves({verbose:true}) as any[]).some(x=>x.to===m.to&&x.captured);
+    const net=PIECE_CP[m.captured]-(recap?PIECE_CP[m.piece]:0);
+    if(net>worst)worst=net;
+  }
+  return worst;
+}
 function positionKey(fen:string){return fen.split(' ').slice(0,4).join(' ')}
 function seenCount(fen:string){ // how often this position already occurred in the game
   const key=positionKey(fen); let n=0;
@@ -659,9 +683,27 @@ async function maybeYasmin(){
   const yasminColor=playerColor==='w'?'b':'w';
   try{
     const endgame=isEndgame();
+    // Opening book: sound weighted repertoire for variety and teaching
+    // structures; the engine takes over once out of book.
+    if(!endgame&&game.history().length<16){
+      const san=bookMove(game.history());
+      if(san){
+        const pauseTarget=tc.base>0&&tc.base<=60?260:tc.base>0&&tc.base<=180?450:650+Math.random()*700;
+        await new Promise(r=>setTimeout(r,pauseTarget));
+        if(seq!==gameSeq||game.fen()!==fen0||over)return;
+        try{const m=game.move(san);if(m){thinking=false;applyMove(m);render();
+          if(!checkEnd()){maybeOfferDraw(yasminColor);updateCoach()}return}}catch{}
+      }
+    }
     // Search budget respects Yasmin's own clock: fast in bullet/blitz,
     // human in rapid/classical, never enough to flag herself thinking.
-    let budget=endgame?1200:(level>=1200?900:650);
+    let budget=endgame?1200:(level>=1200?900:750);
+    // Critical positions deserve deeper thought: in check, or many captures
+    // available (tactical), think longer within the clock caps below.
+    const legalNow=game.moves({verbose:true}) as any[];
+    const tactical=game.inCheck()||legalNow.filter(m=>m.captured).length>=4;
+    if(tactical&&!endgame)budget=Math.round(budget*1.6);
+    if(legalNow.length===1)budget=Math.min(budget,250); // forced move: no theatre
     if(tc.base>0){
       const rem=clocks[yasminColor];
       const byTc=tc.base<=60?420:tc.base<=180?650:tc.base<=300?850:tc.base<=600?1100:1400;
@@ -673,7 +715,7 @@ async function maybeYasmin(){
     // freeze the game (Mohamed: «مكملتش ولا مباراة»).
     const analyzeSafe=async(ms:number):Promise<Line[]>=>{
       const raced=await Promise.race([
-        engine.analyze(game.fen(),6,ms,'yasmin'),
+        engine.analyze(game.fen(),levelProfile(level).multipv,ms,'yasmin'),
         new Promise<Line[]>(r=>setTimeout(()=>r([]),ms+2500)),
       ]);
       if(!raced.length)engine.cancelTag('yasmin');
@@ -710,13 +752,10 @@ async function maybeYasmin(){
       }else if((bestMate!==null&&bestMate>0)||bestIsWinningCapture){
         uci=lines[0].move;
       }else{
-        const windowCp:Record<number,number>={400:150,600:90,800:35,1000:25,1200:15,1400:8};
-        const cap:Record<number,number>={400:250,600:150,800:70,1000:55,1200:40,1400:25};
-        const lim=Math.min(windowCp[level]??35,cap[level]??70);
-        const cands=lines.filter(l=>l===lines[0]||(best-l.cp<=lim&&!(l.mate!==null&&l.mate<0)));
-        const pool=cands.length?cands:[lines[0]];
-        const pick=pool[Math.min(pool.length-1,Math.floor(Math.pow(Math.random(),1.6)*pool.length))];
-        uci=pick.move;
+        // Human-sized variety by softmax over a measured window, with a
+        // hard guard: never hang a minor piece or more (see logic.ts).
+        const hangs=lines.map(l=>hangsCpAfter(l.move));
+        uci=lines[pickLineIndex(lines,level,hangs)].move;
       }
     }
     if(!uci)uci=fallbackMove()||undefined; // engine failed: still move, legally
@@ -785,7 +824,7 @@ async function updateCoach(){
   $('#coachList').innerHTML='<span class="muted">بحسب…</span>';
   for(let attempt=0;attempt<4;attempt++){
     const fen=game.fen();
-    const lines=await engine.analyze(fen,3,1100,'coach');
+    const lines=await engine.analyze(fen,3,1200,'coach');
     if(seq!==coachSeq||!coach)return; // superseded by a newer request/move
     if(game.fen()!==fen){ // position changed while thinking: recompute for the new one
       if(game.turn()===playerColor&&!over&&!reviewMode){updateCoach()}
@@ -804,8 +843,27 @@ async function updateCoach(){
     return;
   }
   const fen=game.fen();
-  const explain=(l:Line)=>{const m=sanOf(fen,l.move);if(m.includes('#'))return'كش مات!';if(m.includes('+'))return'كش يضغط على الملك';if(m.includes('x'))return'أسر يكسب مادة أو موقعًا';if(m==='O-O'||m==='O-O-O')return'تبييت — أمان الملك أولًا';const n=game.history().length;return n<12?'تطوير وسيطرة على الوسط':'تحسين موقع وتنفيذ الخطة'};
-  $('#coachList').innerHTML=coachLines.slice(0,3).map((l,i)=>`<button class="coachMove" data-u="${l.move}"><span class="rank" style="color:${['#81b64c','#4c9be8','#e8b64c'][i]}">${i+1}</span><b>${sanOf(fen,l.move)}</b><span class="ev">${l.mate!==null?('#'+l.mate):((l.cp/100).toFixed(1))}</span><span class="pv">${pvSan(fen,l.pv)}</span><span class="muted">${explain(l)}</span></button>`).join('')+`<div class="muted" dir="ltr">${engine.name} · depth ${coachLines[0]?.depth||0}</div>`;
+  const explain=(l:Line)=>{
+    const m=sanOf(fen,l.move);
+    const g=new Chess(fen); let mv:any=null; try{mv=g.move({from:l.move.slice(0,2),to:l.move.slice(2,4),promotion:l.move[4]||'q'})}catch{}
+    const sac=mv&&VAL[mv.piece]>VAL[mv.captured||'p']&&(g.moves({verbose:true}) as any[]).some(x=>x.to===mv.to&&x.captured);
+    const reply=l.pv[1]?sanOf(g.fen(),l.pv[1]):'';
+    let base:string;
+    if(m.includes('#'))base='كش مات!';
+    else if(l.mate!==null&&l.mate>0)base=`مات قسري في ${l.mate} — امشِ على الخط`;
+    else if(m==='O-O'||m==='O-O-O')base='تبييت — أمان الملك أولًا وتفعيل القلعة';
+    else if(m.includes('+')&&m.includes('x'))base='أسر مع كش — تكسب إيقاعًا ومادة/موقعًا';
+    else if(m.includes('+'))base='كش يضغط على الملك ويجبره على الرد';
+    else if(m.includes('x'))base='أسر مدروس من المحرك — الرد المتوقع في الخط';
+    else if(mv&&(mv.piece==='n'||mv.piece==='b')&&game.history().length<14)base='تطوير قطعة نحو الوسط قبل الهجوم';
+    else if(mv&&mv.piece==='p'&&['d4','e4','d5','e5','c4','c5'].includes(mv.to))base='سيطرة على الوسط وفتح خطوط للقطع';
+    else if(mv&&mv.piece==='k')base='تحسين أمان الملك';
+    else base=game.history().length<12?'تطوير وسيطرة على الوسط':'تحسين موقع القطعة وتنفيذ الخطة';
+    if(sac)base+=' ⚠️ تضحية محسوبة: ستخسر مادة أولًا، فلا تلعبها إلا وأنت شايف التعويض في الخط';
+    else if(reply)base+=` — الرد المتوقع ${reply}`;
+    return base;
+  };
+  $('#coachList').innerHTML=coachLines.slice(0,3).map((l,i)=>`<button class="coachMove" data-u="${l.move}"><span class="rank" style="color:${['#81b64c','#4c9be8','#e8b64c'][i]}">${i+1}</span><b>${sanOf(fen,l.move)}</b><span class="ev">${l.mate!==null?(l.mate>0?'#'+l.mate:'-#'+Math.abs(l.mate)):((l.cp/100).toFixed(1))}</span><span class="pv">${pvSan(fen,l.pv)}</span><span class="muted">${explain(l)}</span></button>`).join('')+`<div class="muted" dir="ltr">${engine.name} · depth ${coachLines[0]?.depth||0}</div>`;
   document.querySelectorAll('.coachMove').forEach(el=>el.addEventListener('click',()=>{const u=(el as HTMLElement).dataset.u!;if(u)tryMove(u.slice(0,2),u.slice(2,4),u[4]||'q')}));
   drawArrows();
 }

@@ -12,6 +12,9 @@ import {
   tickClock,
   validateSavedGame,
   winPct,
+  pickLineIndex,
+  bookMove,
+  OPENING_BOOK,
 } from '../../src/logic';
 
 describe('clock always runs (Mohamed decision 2026-12-19)', () => {
@@ -146,5 +149,50 @@ describe('chess.js rules the app relies on', () => {
     expect(g.move('exd6').captured).toBe('p');
     const p = new Chess('8/P7/8/8/8/8/k6K/8 w - - 0 1');
     expect(p.move({ from: 'a7', to: 'a8', promotion: 'n' }).promotion).toBe('n');
+  });
+});
+
+describe('playing-strength calibration', () => {
+  const line = (move: string, cp: number, mate: number | null = null) => ({ move, cp, mate, pv: [move], depth: 15 });
+  it('never picks a line hanging a minor piece or more at 800', () => {
+    const lines = [line('e2e4', 30), line('d2d4', 10), line('g1f3', -40)];
+    for (let i = 0; i < 200; i++) {
+      const idx = pickLineIndex(lines, 800, [0, 900, 320], () => i / 200);
+      expect(idx).toBe(0);
+    }
+  });
+  it('never picks mate-against when an alternative exists', () => {
+    const lines = [line('e2e4', 0), line('d2d4', -100000, -2)];
+    for (let i = 0; i < 50; i++) expect(pickLineIndex(lines, 400, [0, 0], () => i / 50)).toBe(0);
+  });
+  it('shows human variety within the window at 800', () => {
+    const lines = [line('e2e4', 30), line('d2d4', -60), line('c2c4', -150)];
+    const seen = new Set<number>();
+    for (let i = 0; i < 300; i++) seen.add(pickLineIndex(lines, 800, [0, 0, 0], () => (i * 0.618) % 1));
+    expect(seen.size).toBeGreaterThan(1);
+  });
+  it('higher levels stay closer to the best move', () => {
+    const lines = [line('e2e4', 30), line('d2d4', -170)];
+    let best800 = 0, best1400 = 0;
+    for (let i = 0; i < 400; i++) {
+      if (pickLineIndex(lines, 800, [0, 0], () => (i * 0.618) % 1) === 0) best800++;
+      if (pickLineIndex(lines, 1400, [0, 0], () => (i * 0.618) % 1) === 0) best1400++;
+    }
+    expect(best1400).toBeGreaterThan(best800);
+  });
+});
+
+describe('opening book', () => {
+  it('every book line is legal chess from the start', () => {
+    for (const { moves } of OPENING_BOOK) {
+      const g = new Chess();
+      for (const san of moves) expect(() => g.move(san)).not.toThrow();
+    }
+  });
+  it('answers e4 and d4 with sound replies, and exits out of book', () => {
+    expect(['e5', 'c5', 'e6', 'c6', 'd6', 'd5']).toContain(bookMove(['e4'], () => 0.5));
+    expect(bookMove(['d4'], () => 0.1)).toBeTruthy();
+    expect(bookMove(['h4', 'a5', 'Rh3'], () => 0.5)).toBeNull();
+    expect(bookMove(new Array(16).fill('e4'), () => 0.5)).toBeNull();
   });
 });

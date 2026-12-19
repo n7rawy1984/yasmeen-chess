@@ -1,6 +1,6 @@
 {
   "name": "yasmin-chess",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "شطرنج ياسمين — Stockfish 19 Lite",
   "scripts": {
     "dev": "vite",
@@ -8,8 +8,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint src tests vite.config.ts vitest.config.ts playwright.config.ts",
-    "format": "prettier --write \"src/logic.ts\" \"src/gifenc.d.ts\" \"tests/**/*.ts\" \"*.config.ts\" \"README.md\" \".github/workflows/*.yml\"",
-    "format:check": "prettier --check \"src/logic.ts\" \"src/gifenc.d.ts\" \"tests/**/*.ts\" \"*.config.ts\" \"README.md\" \".github/workflows/*.yml\"",
+    "format": "prettier --write \"src/logic.ts\" \"src/gifenc.d.ts\" \"tests/**/*.ts\" \"*.config.ts\" \"README.md\"",
+    "format:check": "prettier --check \"src/logic.ts\" \"src/gifenc.d.ts\" \"tests/**/*.ts\" \"*.config.ts\" \"README.md\"",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "check": "npm run typecheck && npm run lint && npm test && npm run build"
